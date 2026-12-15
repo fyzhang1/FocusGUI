@@ -23,7 +23,6 @@ Nanyang Technological University · Alibaba Group
 
 [Watch on the homepage](https://fyzhang1.github.io/#publications) · [Download MP4](assets/focusgui_demo.mp4)
 
-A 38-second project video: **FocusGUI — In Tune With You**.
 
 ## Overview
 
