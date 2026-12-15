@@ -19,11 +19,11 @@ Nanyang Technological University · Alibaba Group
 
 ## Demo
 
-[![FocusGUI parallel-phone demo](assets/focusgui_demo_poster.jpg)](https://fyzhang1.github.io/#publications)
+[![FocusGUI — In Tune With You](assets/focusgui_demo_poster.jpg)](https://fyzhang1.github.io/FocusGUI/)
 
 [Watch on the homepage](https://fyzhang1.github.io/#publications) · [Download MP4](assets/focusgui_demo.mp4)
 
-A 36-second illustrative demo of five parallel multimodal GUI workflows, with video, audio, typing, scrolling, and result verification. The interfaces and action sequences are simulated; this is not a recording of model inference. Stock media and sound credits are listed in [Demo media credits](assets/DEMO_MEDIA_CREDITS.md).
+A 38-second project video: **FocusGUI — In Tune With You**.
 
 ## Overview
 
