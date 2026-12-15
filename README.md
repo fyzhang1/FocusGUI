@@ -21,7 +21,7 @@ Nanyang Technological University · Alibaba Group
 
 [![FocusGUI — In Tune With You](assets/focusgui_demo_poster.jpg)](https://fyzhang1.github.io/FocusGUI/)
 
-[Watch on the homepage](https://fyzhang1.github.io/#publications) · [Download MP4](assets/focusgui_demo.mp4)
+[Watch on the homepage](https://fyzhang1.github.io/#publications)
 
 
 ## Overview
