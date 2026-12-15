@@ -13,15 +13,9 @@ Nanyang Technological University · Alibaba Group
 
 **Step-adaptive evidence selection. Compact focus. Original decoder.**
 
-[Demo](#demo) · [Overview](#overview) · [Quick Start](#quick-start) · [Backbones](#other-backbones) · [Code Map](#code-map) · [Citation](#citation)
+[Overview](#overview) · [Quick Start](#quick-start) · [Backbones](#other-backbones) · [Code Map](#code-map) · [Citation](#citation)
 
 </div>
-
-## Demo
-
-[![FocusGUI — In Tune With You](assets/focusgui_demo_poster.jpg)](https://fyzhang1.github.io/FocusGUI/)
-
-[Watch on the homepage](https://fyzhang1.github.io/#publications)
 
 
 ## Overview
