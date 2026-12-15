@@ -12,6 +12,6 @@ cd "${REPO_ROOT}"
 CUDA_VISIBLE_DEVICES="${GPU}" "${PYTHON:-python}" scripts/train_focusgui_lm_adapter_multibackbone.py \
   --backbone vita \
   --pretrained "${PRETRAINED}" \
-  --hidden-cache logs/focusgui_evidence/vita_1_5_hidden_p256_strict.npz \
+  --hidden-cache logs/focusgui_evidence/vita_1_5_hidden_p256_unified_v2.npz \
   --out-dir logs/focusgui_lm_adapter_vita_strict \
   "$@"

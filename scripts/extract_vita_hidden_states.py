@@ -1,12 +1,4 @@
 #!/usr/bin/env python
-"""Extract frozen VITA multimodal hidden states for the FocusGUI pipeline.
-
-This extractor follows the same local VITA preprocessing/generation path used
-by the OmniGUI raw evaluation: ``omni_doc_to_text`` provides the prompt and
-``omni_doc_to_visual`` provides video/audio/image inputs.  It captures the LLM
-prefill hidden state with a forward hook and never reads labels or predictions
-to construct features.
-"""
 
 from __future__ import annotations
 
@@ -21,7 +13,6 @@ from typing import Dict, List
 import numpy as np
 import soundfile as sf
 import torch
-from decord import VideoReader, cpu
 from PIL import Image
 from tqdm import tqdm
 
@@ -31,7 +22,7 @@ if os.environ.get("VITA_CODE_PATH"):
     sys.path.insert(0, os.environ["VITA_CODE_PATH"])
 
 from lmms_eval.models.simple.vita import VITA  # noqa: E402
-from lmms_eval.tasks.agentcpm_gui.utils import omni_doc_to_text, omni_doc_to_visual  # noqa: E402
+from lmms_eval.tasks.agentcpm_gui.utils import unified_v2_doc_to_messages
 from scripts.focusgui_common import load_docs, projection_matrix  # noqa: E402
 
 from vita.constants import DEFAULT_AUDIO_TOKEN, DEFAULT_IMAGE_TOKEN, IMAGE_TOKEN_INDEX  # noqa: E402
@@ -43,10 +34,12 @@ def cache_key(doc: Dict) -> str:
     return f"{doc['chunk']}:{doc['doc_id']}"
 
 
-def load_existing(path: Path) -> Dict[str, Dict]:
+def load_existing(path: Path, max_frames: int) -> Dict[str, Dict]:
     if not path.exists():
         return {}
     data = np.load(path, allow_pickle=True)
+    if "unified_v2_frames" not in data or int(data["unified_v2_frames"].item()) != max_frames:
+        raise ValueError(f"Incompatible VITA cache {path}. Use a fresh --out path.")
     keys = [str(x) for x in data["keys"].tolist()]
     return {
         key: {
@@ -58,7 +51,7 @@ def load_existing(path: Path) -> Dict[str, Dict]:
     }
 
 
-def save_cache(path: Path, records: Dict[str, Dict], proj_dim: int, projection_seed: int) -> None:
+def save_cache(path: Path, records: Dict[str, Dict], proj_dim: int, projection_seed: int, max_frames: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     keys = sorted(records, key=lambda x: tuple(map(int, x.split(":"))))
     global_features = np.stack([records[k]["global_feature"] for k in keys]).astype(np.float16)
@@ -68,6 +61,7 @@ def save_cache(path: Path, records: Dict[str, Dict], proj_dim: int, projection_s
     np.savez_compressed(
         tmp,
         keys=np.array(keys),
+        unified_v2_frames=np.array(max_frames),
         global_features=global_features,
         query_features=query_features,
         meta=meta,
@@ -111,15 +105,17 @@ def _find_llm_norm(model: VITA) -> torch.nn.Module:
     return matches[-1][1]
 
 
-def _prepare_visual_inputs(model: VITA, doc: Dict) -> tuple[str, torch.Tensor, Dict]:
-    prompt = omni_doc_to_text(doc, {"media_dir": "data/benchmark"})
-    visuals = omni_doc_to_visual(doc, {"media_dir": "data/benchmark"})
-    visuals = model.flatten([visuals])
-
+def _prepare_visual_inputs(model: VITA, doc: Dict):
+    messages = unified_v2_doc_to_messages(doc, {"media_dir": "data/benchmark"})
+    parts = []
     audios = None
     image_tensors = []
     modality = "lang"
-    for visual in visuals:
+    for item in messages[1]["content"]:
+        if item["type"] == "text":
+            parts.append(item["text"])
+            continue
+        visual = item["url"]
         if model._is_video_path(visual):
             video_frames, slice_len = model._get_rawvideo_dec(
                 os.path.abspath(visual),
@@ -129,33 +125,33 @@ def _prepare_visual_inputs(model: VITA, doc: Dict) -> tuple[str, torch.Tensor, D
                 image_aspect_ratio=getattr(model._model.config, "image_aspect_ratio", None),
             )
             image_tensors.append(video_frames.half().cuda())
-            prompt = DEFAULT_IMAGE_TOKEN * slice_len + "\n" + prompt
+            parts.append(DEFAULT_IMAGE_TOKEN * slice_len)
             modality = "video"
         elif model._is_image_path(visual):
             image = Image.open(os.path.abspath(visual)).convert("RGB")
             image_tensor_piece, p_num = model._prepare_image_tensor(image)
             image_tensors.append(image_tensor_piece)
-            prompt = DEFAULT_IMAGE_TOKEN * p_num + "\n" + prompt
+            parts.append(DEFAULT_IMAGE_TOKEN * p_num)
             if modality != "video":
                 modality = "image"
         elif model._is_audio_path(visual):
             audios = model._prepare_audio(visual)
-            prompt = prompt + DEFAULT_AUDIO_TOKEN
+            parts.append(DEFAULT_AUDIO_TOKEN)
         elif isinstance(visual, Image.Image):
             image_tensor_piece, p_num = model._prepare_image_tensor(visual.convert("RGB"))
             image_tensors.append(image_tensor_piece)
-            prompt = DEFAULT_IMAGE_TOKEN * p_num + "\n" + prompt
+            parts.append(DEFAULT_IMAGE_TOKEN * p_num)
             if modality != "video":
                 modality = "image"
         elif isinstance(visual, dict) and "array" in visual:
             temp_file_name = f"temp_vita_hidden_{model.rank}.wav"
             sf.write(temp_file_name, visual["array"], visual["sampling_rate"])
             audios = model._prepare_audio(temp_file_name)
-            prompt = prompt + DEFAULT_AUDIO_TOKEN
+            parts.append(DEFAULT_AUDIO_TOKEN)
             os.remove(temp_file_name)
         elif isinstance(visual, dict) and "path" in visual and model._is_audio_path(visual["path"]):
             audios = model._prepare_audio(visual["path"])
-            prompt = prompt + DEFAULT_AUDIO_TOKEN
+            parts.append(DEFAULT_AUDIO_TOKEN)
 
     has_real_audio = audios is not None
 
@@ -176,7 +172,9 @@ def _prepare_visual_inputs(model: VITA, doc: Dict) -> tuple[str, torch.Tensor, D
         }
 
     conv = conv_templates[model.conv_template].copy()
-    conv.append_message(conv.roles[0], prompt)
+    system = messages[0]["content"][0]["text"]
+    conv.system = [system] * len(conv.system) if isinstance(conv.system, (tuple, list)) else system
+    conv.append_message(conv.roles[0], "\n".join(parts))
     conv.append_message(conv.roles[1], None)
     full_prompt = conv.get_prompt(modality)
     if has_real_audio:
@@ -240,11 +238,11 @@ def extract_one(model: VITA, doc: Dict, proj_dim: int, projection_seed: int, max
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", default="logs/focusgui_evidence/vita_1_5_hidden_p256_strict.npz")
+    parser.add_argument("--out", default="logs/focusgui_evidence/vita_1_5_hidden_p256_unified_v2.npz")
     parser.add_argument("--pretrained", default=os.environ.get("VITA_PRETRAINED", "VITA-MLLM/VITA-1.5"))
     parser.add_argument("--proj-dim", type=int, default=256)
     parser.add_argument("--projection-seed", type=int, default=20260705)
-    parser.add_argument("--max-frames", type=int, default=32)
+    parser.add_argument("--max-frames", type=int, default=4)
     parser.add_argument("--max-new-tokens", type=int, default=1)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--start", type=int, default=0)
@@ -257,7 +255,7 @@ def main() -> None:
     if args.limit is not None:
         selected = selected[: args.limit]
 
-    records = load_existing(out_path)
+    records = load_existing(out_path, args.max_frames)
     model = VITA(pretrained=args.pretrained, max_frames=args.max_frames, batch_size=1)
     failures = []
     completed_since_save = 0
@@ -285,9 +283,9 @@ def main() -> None:
             gc.collect()
             torch.cuda.empty_cache()
         if completed_since_save >= args.save_every:
-            save_cache(out_path, records, args.proj_dim, args.projection_seed)
+            save_cache(out_path, records, args.proj_dim, args.projection_seed, args.max_frames)
             completed_since_save = 0
-    save_cache(out_path, records, args.proj_dim, args.projection_seed)
+    save_cache(out_path, records, args.proj_dim, args.projection_seed, args.max_frames)
     if failures:
         out_path.with_suffix(".failures.json").write_text(json.dumps(failures, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({"saved": str(out_path), "records": len(records), "failures": len(failures)}, ensure_ascii=False, indent=2))

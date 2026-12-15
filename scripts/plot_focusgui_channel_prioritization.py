@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-"""Plot held-out channel priorities for the corrected generative FocusGUI model."""
 
 from __future__ import annotations
 
@@ -122,7 +121,6 @@ def markdown_table(matrix: np.ndarray, labels: Sequence[str], counts: Sequence[i
 
 
 def between_group_stat(values: np.ndarray, labels: np.ndarray, keys: Sequence[str]) -> np.ndarray:
-    """Weighted between-group variance, independently for each channel."""
     overall = values.mean(axis=0)
     statistic = np.zeros(values.shape[1], dtype=np.float64)
     for key in keys:
@@ -151,7 +149,6 @@ def clustered_permutation_tests(
     seed: int = 20260826,
     permutations: int = 5000,
 ) -> Dict[str, Dict[str, Dict[str, float]]]:
-    """Test category and phase association without treating steps as independent."""
     rng = np.random.default_rng(seed)
     category_observed = between_group_stat(weights, category_labels, category_keys)
     phase_observed = between_group_stat(weights, phase_labels, phase_keys)
@@ -224,13 +221,13 @@ def main() -> None:
         raise ValueError("The source is not a corrected frozen-decoder/frozen-LM-head FocusGUI result.")
     if report.get("legacy_classification_head_used") is not False:
         raise ValueError("Legacy classification-head output is not valid for this analysis.")
-    if report.get("gate_type") != "frozen-fullmodal-query-conditioned additive evidence posterior":
+    if report.get("fusion_mode") != "dynamic" or report.get("evaluation_scope", {}).get("split") != "test":
         raise ValueError("The source does not contain the dynamic FocusGUI evidence posterior.")
 
     records = report.get("records", [])
     expected = int(report["split"]["test_steps"])
-    if len(records) != expected or expected != 508:
-        raise ValueError(f"Expected 508 held-out records, found {len(records)}")
+    if not report["evaluation_scope"].get("is_full_split") or not expected or len(records) != expected or len({row["global_id"] for row in records}) != expected:
+        raise ValueError(f"Expected {expected} unique held-out records, found {len(records)}")
 
     weights, category_groups, phase_groups = [], defaultdict(list), defaultdict(list)
     record_categories, record_phases, record_episodes = [], [], []
@@ -299,10 +296,10 @@ def main() -> None:
         phase_keys,
     )
     audit = {
-        "source": str(source.relative_to(REPO_ROOT)),
+        "source": args.results,
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "method": report["method"],
-        "gate_type": report["gate_type"],
+        "fusion_mode": report["fusion_mode"],
         "held_out_steps": len(records),
         "held_out_episodes": int(report["split"]["test_episodes"]),
         "channels": list(CHANNELS),
@@ -333,9 +330,9 @@ def main() -> None:
 
     category_range = 100.0 * (category_matrix.max(axis=1) - category_matrix.min(axis=1))
     phase_range = 100.0 * (phase_matrix.max(axis=1) - phase_matrix.min(axis=1))
-    report_md = f"""# Corrected FocusGUI Channel Prioritization
+    report_md = f"""# FocusGUI Channel Prioritization
 
-This analysis uses the corrected generative FocusGUI result, in which the original omni-modal decoder and LM head are frozen and no legacy classification head is used. All statistics come from the `508` held-out test actions (`142` episodes). Task labels and step indices are used only to aggregate post-inference weights; they are never inputs to the gate.
+{audit['held_out_steps']} steps across {audit['held_out_episodes']} episodes.
 
 ![FocusGUI channel prioritization](focusgui_channel_prioritization.png)
 
@@ -374,20 +371,7 @@ Category labels are permuted across episodes; phase labels are permuted only amo
         )
     report_md += f"""
 
-The mean per-action total-variation distance from the global channel distribution is `{audit['per_sample_adaptation']['mean_total_variation_from_global_mean']:.4f}` (median `{audit['per_sample_adaptation']['median_total_variation_from_global_mean']:.4f}`). This confirms that the dynamic gate does not apply one identical weight vector to every action.
-
-## Honest Interpretation
-
-- Localization places the largest mean weight on the integrated full-modal channel, followed by interaction state. This is consistent with relying on the current integrated GUI state, but it is not a pure screen-only routing pattern.
-- Instant Response assigns the highest Audio weight among the five categories. This is the clearest task-category-aligned shift in the current result.
-- Temporal Reasoning does **not** prioritize the standalone Video channel: its mean Video weight is below the overall Video mean. Cross-modal Discrimination likewise does **not** assign its highest weight to standalone Audio. These intuitively attractive patterns are not supported by the current checkpoint and must not be claimed.
-- Interaction phase produces a stronger routing shift than task category. Initial actions strongly prioritize interaction state; later actions reduce state weight and place more mass on audio, video, and integrated full-modal evidence.
-- Cluster-aware permutation tests confirm this phase dependence for Text/History, Audio, Video, Interaction State, and Full-modal Hidden after multiple-testing correction ($q<0.001$). In contrast, no task-category association remains significant after correcting across seven channels. Category differences in this figure are therefore descriptive tendencies, not confirmatory evidence.
-- The integrated full-modal channel already contains mixed audio-visual information. Therefore, a low standalone Audio or Video weight can reflect redundancy with the integrated channel rather than rejection of that modality.
-
-## Scientific Scope
-
-The heatmap visualizes the gate's learned routing posterior, not a causal oracle of modality importance. The current evidence establishes adaptive channel prioritization across individual actions and interaction phases. It does not establish a statistically robust task-category effect, although several descriptive category tendencies are visible. Causal claims about whether a channel is necessary still require modality ablation or intervention.
+The mean per-action total-variation distance from the global channel distribution is `{audit['per_sample_adaptation']['mean_total_variation_from_global_mean']:.4f}` (median `{audit['per_sample_adaptation']['median_total_variation_from_global_mean']:.4f}`).
 
 Source SHA-256: `{audit['source_sha256']}`
 """

@@ -1,22 +1,3 @@
-"""
-Baichuan-Omni-1.5 API Model Adapter for lmms-eval
-
-This module provides integration with Baichuan-Omni-1.5 model via its custom FastAPI server.
-The server exposes a /chat endpoint that accepts multipart form data
-with instruction text, input_type, and an optional file upload.
-
-Note: Baichuan server only accepts ONE file per request.
-When multiple media types are present, we prioritize: video > image > audio,
-since video contains the most information (visual + temporal).
-
-Usage:
-    python -m lmms_eval \
-        --model baichuan_omni \
-        --model_args api_url=$BAICHUAN_OMNI_API_URL \
-        --tasks task_v2_baichuan_omni \
-        --batch_size 1
-"""
-
 import io
 import json
 import os
@@ -44,22 +25,8 @@ NUM_SECONDS_TO_SLEEP = 5
 
 @register_model("baichuan_omni")
 class BaichuanOmni(lmms):
-    """
-    Baichuan-Omni-1.5 model adapter using custom FastAPI HTTP endpoint.
 
-    The server accepts multipart form data:
-    - instruction: str (text prompt)
-    - input_type: str (one of: "text", "audio", "image", "video")
-    - file: UploadFile (optional, single file)
-
-    Returns JSON: {"response": str, "audio_base64": str|null}
-    Response may end with "<|endoftext|>" which needs to be stripped.
-
-    Important: Only ONE file is supported per request. When the message
-    contains multiple media types, priority is: video > image > audio.
-    """
-
-    is_simple: bool = False  # Use ConfigurableMessagesTask to receive doc_to_messages
+    is_simple: bool = False
 
     def __init__(
         self,
@@ -94,7 +61,6 @@ class BaichuanOmni(lmms):
         self.video_max_pixels = int(video_max_pixels) if video_max_pixels not in (None, "", "none") else None
         self.local_max_new_tokens = int(local_max_new_tokens) if local_max_new_tokens not in (None, "", "none") else None
 
-        # Distributed setup
         accelerator = Accelerator()
         self.accelerator = accelerator
         self._rank = self.accelerator.local_process_index
@@ -138,7 +104,6 @@ class BaichuanOmni(lmms):
                 )
             eval_logger.info(f"Initialized BaichuanOmni with endpoint: {self.api_url}")
 
-        # Response caching setup
         if self.continual_mode:
             if response_persistent_folder is None:
                 response_persistent_folder = "./logs/baichuan_omni_persistent_folder"
@@ -157,18 +122,7 @@ class BaichuanOmni(lmms):
                 self.response_cache = {}
                 self.cache_mode = "start"
 
-    # ------------------------------------------------------------------
-    # Message parsing (same logic as gemini adapter)
-    # ------------------------------------------------------------------
     def _parse_messages(self, messages: List[Dict]) -> Tuple[str, str, List]:
-        """
-        Parse messages format to extract system prompt, user text, and visuals.
-
-        Returns:
-            Tuple of (system_text, combined_user_text, all_visuals)
-            where all_visuals is a list of (type, path) tuples:
-              type is one of: "image", "video", "audio"
-        """
         system_texts = []
         all_texts = []
         all_visuals = []
@@ -231,22 +185,14 @@ class BaichuanOmni(lmms):
         combined_text = "\n\n".join(all_texts)
         return system_text, combined_text, all_visuals
 
-    # ------------------------------------------------------------------
-    # Clean response
-    # ------------------------------------------------------------------
     @staticmethod
     def _clean_response(text: str) -> str:
-        """Strip Baichuan-specific artifacts from response."""
         if not text:
             return ""
-        # Strip trailing <|endoftext|>
         if text.endswith("<|endoftext|>"):
             text = text[: -len("<|endoftext|>")].strip()
         return text.strip()
 
-    # ------------------------------------------------------------------
-    # Determine mime type from extension
-    # ------------------------------------------------------------------
     @staticmethod
     def _get_mime_type(path: str) -> str:
         ext = path.lower().rsplit(".", 1)[-1] if "." in path else ""
@@ -270,20 +216,8 @@ class BaichuanOmni(lmms):
         }
         return mime_map.get(ext, "application/octet-stream")
 
-    # ------------------------------------------------------------------
-    # Select primary media (Baichuan only supports ONE file per request)
-    # ------------------------------------------------------------------
     @staticmethod
     def _select_primary_media(visuals: List[Tuple[str, str]]) -> Tuple[str, str]:
-        """
-        Select the most informative single media file.
-
-        Priority: video > image > audio
-        For each type, take the LAST occurrence (most recent/primary).
-
-        Returns:
-            Tuple of (input_type, file_path) or ("text", "") if no media
-        """
         video_path = None
         image_path = None
         audio_path = None
@@ -296,7 +230,6 @@ class BaichuanOmni(lmms):
             elif vtype == "audio":
                 audio_path = vpath
 
-        # Priority: video > image > audio
         if video_path and os.path.exists(video_path):
             return "video", video_path
         if image_path and os.path.exists(image_path):
@@ -306,22 +239,9 @@ class BaichuanOmni(lmms):
 
         return "text", ""
 
-    # ------------------------------------------------------------------
-    # Build multipart request
-    # ------------------------------------------------------------------
     def _build_request(
         self, instruction: str, visuals: List[Tuple[str, str]]
     ) -> Tuple[dict, dict, str]:
-        """
-        Build multipart form data for the Baichuan /v1/chat/multimodal endpoint.
-
-        Args:
-            instruction: The text prompt (system + user combined)
-            visuals: List of (type, path) tuples
-
-        Returns:
-            Tuple of (data dict, files dict, selected_input_type)
-        """
         input_type, file_path = self._select_primary_media(visuals)
 
         data = {
@@ -332,7 +252,6 @@ class BaichuanOmni(lmms):
 
         if file_path:
             mime = self._get_mime_type(file_path)
-            # Map input_type to the correct form field name
             file_field_map = {
                 "video": "video_file",
                 "image": "image_file",
@@ -390,7 +309,6 @@ class BaichuanOmni(lmms):
         torchaudio.info = _info
 
     def _ensure_chat_token_ids(self) -> None:
-        """Baichuan's local generation config may omit chat role token ids."""
         role_tokens = {
             "user_token_id": "<C_Q>",
             "assistant_token_id": "<C_A>",
@@ -405,7 +323,6 @@ class BaichuanOmni(lmms):
             eval_logger.info(f"Set Baichuan generation_config.{attr}={token_id} from {token}")
 
     def _apply_local_resource_limits(self) -> None:
-        """Apply explicit, fixed local inference budgets for reproducible runs."""
         config = getattr(self._processor, "config", None)
         if config is None:
             return
@@ -424,7 +341,6 @@ class BaichuanOmni(lmms):
             eval_logger.info(f"Set Baichuan video_config.max_pixels={self.video_max_pixels}")
 
     def _patch_visual_encoder_position_embeddings(self) -> None:
-        """Adapt Baichuan's old Qwen2-VL visual forward to newer Transformers."""
         visual_model = getattr(getattr(self._model, "model", None), "visual_model", None)
         if visual_model is None or not hasattr(visual_model, "blocks"):
             return
@@ -514,11 +430,7 @@ class BaichuanOmni(lmms):
         new_tokens = outputs[0][input_len:]
         return self._clean_response(self._tokenizer.decode(new_tokens, skip_special_tokens=True))
 
-    # ------------------------------------------------------------------
-    # Generate
-    # ------------------------------------------------------------------
     def generate_until(self, requests) -> List[str]:
-        """Generate responses for a list of requests."""
         res = []
         pbar = tqdm(
             total=len(requests),
@@ -532,9 +444,7 @@ class BaichuanOmni(lmms):
         for request in requests:
             args = request.args
 
-            # Parse request arguments
             if len(args) >= 6 and callable(args[1]):
-                # Messages mode
                 ctx, doc_to_messages_func, gen_kwargs, doc_id, task, split = args
                 messages = doc_to_messages_func(self.task_dict[task][split][doc_id])
                 system_prompt, user_text, visuals = self._parse_messages(messages)
@@ -544,7 +454,6 @@ class BaichuanOmni(lmms):
                 pbar.update(1)
                 continue
 
-            # Check cache
             if self.continual_mode and self.cache_mode == "resume":
                 doc_uuid = get_uuid(task, split, doc_id)
                 if doc_uuid in self.response_cache:
@@ -554,7 +463,6 @@ class BaichuanOmni(lmms):
                         pbar.update(1)
                         continue
 
-            # Combine system prompt and user text as the instruction
             instruction_parts = []
             if system_prompt:
                 instruction_parts.append(
@@ -618,7 +526,6 @@ class BaichuanOmni(lmms):
             res.append(response_text)
             pbar.update(1)
 
-            # Cache response
             if self.continual_mode:
                 doc_uuid = get_uuid(task, split, doc_id)
                 self.response_cache[doc_uuid] = response_text

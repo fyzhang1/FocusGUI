@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-"""Shared data and projection utilities for the final FocusGUI pipeline."""
 
 from __future__ import annotations
 
@@ -15,7 +14,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_docs() -> List[Dict]:
-    """Load both OmniGUI chunks with stable local and global identifiers."""
     docs: List[Dict] = []
     for chunk in (0, 1):
         path = REPO_ROOT / f"data/qwen2_5_omni_chunks/chunk{chunk}.json"
@@ -29,7 +27,6 @@ def load_docs() -> List[Dict]:
 def split_by_episode(
     docs: Sequence[Dict], test_ratio: float, dev_ratio: float, seed: int
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Create deterministic train/dev/test splits with disjoint episodes."""
     groups = np.asarray([f"{doc.get('app')}-{doc.get('episode_id')}" for doc in docs])
     unique = np.asarray(sorted(set(groups.tolist())))
     rng = np.random.default_rng(seed)
@@ -54,7 +51,6 @@ def split_by_episode(
 def projection_matrix(
     hidden_dim: int, proj_dim: int, seed: int, device: torch.device
 ) -> torch.Tensor:
-    """Build the fixed signed random projection used by frozen evidence extractors."""
     generator = torch.Generator(device="cpu").manual_seed(seed)
     signs = torch.randint(
         0, 2, (hidden_dim, proj_dim), generator=generator, dtype=torch.float32

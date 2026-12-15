@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-"""Create deterministic, episode-preserving OmniGUI data chunks."""
 
 from __future__ import annotations
 

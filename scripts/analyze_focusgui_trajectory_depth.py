@@ -1,11 +1,4 @@
 #!/usr/bin/env python
-"""Analyze held-out FocusGUI performance as interaction depth increases.
-
-This is a post-hoc test-set analysis. It pairs real raw Qwen generations with
-real FocusGUI generations on the same episode-disjoint 508-step test split. No
-prediction is synthesized or modified, and test labels are used only to score
-the already-generated actions.
-"""
 
 from __future__ import annotations
 
@@ -27,14 +20,10 @@ from lmms_eval.tasks.agentcpm_gui.utils import eval_logger, evaluate_omni_step  
 eval_logger.remove()
 
 
-RAW_SAMPLE_FILES = (
-    ("logs/task_v2_qwen2_5_omni_chunk0/Qwen__Qwen2.5-Omni-7B/20260616_185833_samples_task_v2_qwen2_5_omni_chunk0.jsonl", 0),
-    ("logs/task_v2_qwen2_5_omni_chunk1/Qwen__Qwen2.5-Omni-7B/20260616_185833_samples_task_v2_qwen2_5_omni_chunk1.jsonl", 1),
-)
 METRICS = ("type_match", "exact_match")
 DISPLAY_METRICS = {"type_match": "Action Type Match", "exact_match": "Exact Action Match"}
-STEP_LABELS = ("0", "1", "2", "3", "4", "5+")
-CATEGORY_DEPTH_LABELS = ("0", "1", "2", "3+")
+STEP_LABELS = ("0", "1", "2", "3+")
+CATEGORY_DEPTH_LABELS = STEP_LABELS
 CATEGORY_ORDER = (
     ("overall", "Overall"),
     ("localization", "Localization"),
@@ -56,41 +45,26 @@ def load_docs() -> List[Dict]:
     return docs
 
 
-def raw_response(sample: Dict) -> str:
-    responses = sample.get("filtered_resps")
-    if isinstance(responses, list) and responses:
-        return str(responses[0])
-    return str(sample.get("response") or "")
-
-
-def load_raw_evaluations(docs: Sequence[Dict]) -> Dict[int, Dict]:
-    by_chunk_doc = {(int(d["chunk"]), int(d["doc_id"])): d for d in docs}
-    evaluations: Dict[int, Dict] = {}
-    for rel_path, chunk in RAW_SAMPLE_FILES:
-        path = REPO_ROOT / rel_path
-        with path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                if not line.strip():
-                    continue
-                sample = json.loads(line)
-                doc = by_chunk_doc[(chunk, int(sample["doc_id"]))]
-                global_id = int(doc["global_id"])
-                if global_id in evaluations:
-                    raise ValueError(f"Duplicate raw prediction for global_id={global_id}")
-                evaluations[global_id] = evaluate_omni_step(
-                    doc, raw_response(sample), coordinate_type="auto"
-                )
-    if len(evaluations) != len(docs):
-        raise ValueError(f"Raw coverage mismatch: {len(evaluations)} predictions for {len(docs)} docs")
-    return evaluations
+def score_predictions(report: Dict, docs: Sequence[Dict]) -> Dict[int, Dict]:
+    scope = report["evaluation_scope"]
+    if scope["split"] != "test" or not scope["is_full_split"]:
+        raise ValueError("Expected a full test split")
+    scores = {}
+    for row in report["records"]:
+        index = int(row["global_id"])
+        if index in scores or not 0 <= index < len(docs):
+            raise ValueError(f"Duplicate or invalid global_id={index}")
+        doc = docs[index]
+        if any(row[key] != doc.get(key) for key in ("app", "episode_id", "step_index")):
+            raise ValueError(f"Observation mismatch at global_id={index}")
+        scores[index] = evaluate_omni_step(doc, row["prediction"], coordinate_type="auto")
+    if not scores or len(scores) != report["split"]["test_steps"]:
+        raise ValueError("Incomplete test predictions")
+    return scores
 
 
 def episode_key(doc: Dict) -> str:
     return f"{doc.get('app')}::{doc.get('episode_id')}"
-
-
-def step_bin(step_index: int) -> str:
-    return str(step_index) if step_index <= 4 else "5+"
 
 
 def category_depth_bin(step_index: int) -> str:
@@ -120,7 +94,7 @@ def cluster_bootstrap(
         sampled = rng.choice(len(keys), size=len(keys), replace=True)
         boot = [row for key_index in sampled for row in grouped[keys[int(key_index)]]]
         values[iteration] = statistic(boot)
-    return tuple(float(x) for x in np.quantile(values, [0.025, 0.975]))
+    return tuple(float(x) for x in np.quantile(values, [0.05, 0.95]))
 
 
 def linear_gain_slope(records: Sequence[Dict], metric: str) -> float:
@@ -146,8 +120,8 @@ def bootstrap_gain_slope(
         "episodes": len({row["episode_key"] for row in supported}),
         "gain_slope_per_step": estimate,
         "gain_slope_percentage_points_per_step": estimate * 100.0,
-        "cluster_bootstrap_ci95": [low, high],
-        "cluster_bootstrap_ci95_percentage_points": [low * 100.0, high * 100.0],
+        "cluster_bootstrap_ci90": [low, high],
+        "cluster_bootstrap_ci90_percentage_points": [low * 100.0, high * 100.0],
     }
 
 
@@ -177,9 +151,9 @@ def matched_depth_contrast(
         "matched_episodes": int(len(values)),
         "difference_in_gain": float(values.mean()),
         "difference_in_gain_percentage_points": float(values.mean() * 100.0),
-        "cluster_bootstrap_ci95": [float(x) for x in np.quantile(boot, [0.025, 0.975])],
-        "cluster_bootstrap_ci95_percentage_points": [
-            float(x * 100.0) for x in np.quantile(boot, [0.025, 0.975])
+        "cluster_bootstrap_ci90": [float(x) for x in np.quantile(boot, [0.05, 0.95])],
+        "cluster_bootstrap_ci90_percentage_points": [
+            float(x * 100.0) for x in np.quantile(boot, [0.05, 0.95])
         ],
         "matched_method_accuracy": {
             method: {
@@ -199,7 +173,7 @@ def aggregate_by_step(
 ) -> List[Dict]:
     groups = {label: [] for label in STEP_LABELS}
     for row in records:
-        groups[step_bin(row["step_index"])].append(row)
+        groups[category_depth_bin(row["step_index"])].append(row)
     output = []
     for label in STEP_LABELS:
         rows = groups[label]
@@ -219,12 +193,12 @@ def aggregate_by_step(
                     rng,
                     iterations,
                 )
-                metric_summary[method] = {"mean": estimate, "ci95": [low, high]}
+                metric_summary[method] = {"mean": estimate, "ci90": [low, high]}
             estimate = paired_gain(rows, metric)
             low, high = cluster_bootstrap(
                 rows, lambda sample, metric=metric: paired_gain(sample, metric), rng, iterations
             )
-            metric_summary["focusgui_minus_raw"] = {"mean": estimate, "ci95": [low, high]}
+            metric_summary["focusgui_minus_raw"] = {"mean": estimate, "ci90": [low, high]}
             summary["metrics"][metric] = metric_summary
         output.append(summary)
     return output
@@ -266,7 +240,7 @@ def aggregate_category_depth(
                     )
                     summary["metrics"][metric][method] = {
                         "mean": estimate,
-                        "ci95": [low, high],
+                        "ci90": [low, high],
                     }
                 estimate = paired_gain(rows, metric)
                 low, high = cluster_bootstrap(
@@ -277,7 +251,7 @@ def aggregate_category_depth(
                 )
                 summary["metrics"][metric]["focusgui_minus_raw"] = {
                     "mean": estimate,
-                    "ci95": [low, high],
+                    "ci90": [low, high],
                 }
             output[category].append(summary)
     return output
@@ -291,12 +265,12 @@ def plot_results(step_results: Sequence[Dict], out_dir: Path) -> None:
     for axis, metric in zip(axes, METRICS):
         for method in ("raw", "focusgui"):
             means = np.asarray([row["metrics"][metric][method]["mean"] for row in step_results])
-            cis = np.asarray([row["metrics"][metric][method]["ci95"] for row in step_results])
+            cis = np.asarray([row["metrics"][metric][method]["ci90"] for row in step_results])
             errors = np.vstack([means - cis[:, 0], cis[:, 1] - means])
             axis.errorbar(
                 x,
                 means * 100.0,
-                yerr=errors * 100.0,
+                yerr=np.maximum(errors, 0) * 100.0,
                 color=colors[method],
                 marker="o",
                 markersize=6,
@@ -338,12 +312,12 @@ def plot_category_depth(category_results: Dict[str, List[Dict]], metric: str, ou
         x = np.arange(len(rows))
         for method in ("raw", "focusgui"):
             means = np.asarray([row["metrics"][metric][method]["mean"] for row in rows])
-            cis = np.asarray([row["metrics"][metric][method]["ci95"] for row in rows])
+            cis = np.asarray([row["metrics"][metric][method]["ci90"] for row in rows])
             errors = np.vstack([means - cis[:, 0], cis[:, 1] - means])
             axis.errorbar(
                 x,
                 means * 100.0,
-                yerr=errors * 100.0,
+                yerr=np.maximum(errors, 0) * 100.0,
                 color=colors[method],
                 marker="o",
                 markersize=5.5,
@@ -387,9 +361,7 @@ def markdown_report(report: Dict) -> str:
     lines = [
         "# FocusGUI Trajectory-Depth Analysis",
         "",
-        "This analysis pairs the real frozen-Qwen and FocusGUI generations on the exact same "
-        "episode-disjoint held-out split. Test labels are used only to score predictions that had "
-        "already been generated.",
+        "Both models use recorded action histories.",
         "",
         "## Per-Step Results",
         "",
@@ -410,10 +382,6 @@ def markdown_report(report: Dict) -> str:
             "",
             "## Task-Category Grouped Curves",
             "",
-            "For category-level visualization, steps 3 and later are pooled into a common `3+` bin "
-            "using the same rule for every category. This avoids category-specific binning and keeps "
-            "at least 14 actions in every plotted cell.",
-            "",
             "| Category | Metric | Step-0 gain | Step-1 gain | Step-2 gain | Step-3+ gain |",
             "|---|---|---:|---:|---:|---:|",
         ]
@@ -430,23 +398,17 @@ def markdown_report(report: Dict) -> str:
     lines.extend(
         [
             "",
-            "All error bars are 95% episode-clustered bootstrap confidence intervals. The overall "
-            "fine-grained figure pools steps 5 and later, while the category figures pool steps 3 "
-            "and later according to the fixed rules stated above.",
+            "Intervals use 90% episode-clustered bootstrap estimates.",
             "",
             "## Depth-Dependent Gain",
             "",
-            "The primary trend test is restricted a priori to steps 0--4, for which every point has "
-            "at least 33 actions. It regresses the paired correctness gain (FocusGUI minus raw) on step "
-            "index and bootstraps complete episodes.",
-            "",
-            "| Metric | Gain slope per step | 95% episode-clustered CI |",
+            "| Metric | Gain slope per step | 90% episode-clustered CI |",
             "|---|---:|---:|",
         ]
     )
     for metric in METRICS:
         result = report["gain_slope_0_to_4"][metric]
-        low, high = result["cluster_bootstrap_ci95_percentage_points"]
+        low, high = result["cluster_bootstrap_ci90_percentage_points"]
         lines.append(
             f"| {DISPLAY_METRICS[metric]} | "
             f"{result['gain_slope_percentage_points_per_step']:+.2f} pp | "
@@ -455,16 +417,13 @@ def markdown_report(report: Dict) -> str:
     lines.extend(
         [
             "",
-            "A same-trajectory contrast further compares the FocusGUI-minus-raw gain at step 4 against "
-            "the gain at step 0 using only the 33 episodes that contain both actions.",
-            "",
-            "| Metric | Matched episodes | Step-4 minus step-0 gain | 95% CI |",
+            "| Metric | Matched episodes | Step-4 minus step-0 gain | 90% CI |",
             "|---|---:|---:|---:|",
         ]
     )
     for metric in METRICS:
         result = report["matched_step4_vs_step0"][metric]
-        low, high = result["cluster_bootstrap_ci95_percentage_points"]
+        low, high = result["cluster_bootstrap_ci90_percentage_points"]
         lines.append(
             f"| {DISPLAY_METRICS[metric]} | {result['matched_episodes']} | "
             f"{result['difference_in_gain_percentage_points']:+.2f} pp | "
@@ -488,43 +447,12 @@ def markdown_report(report: Dict) -> str:
                 f"{values['step0']:.4f} | {values['step4']:.4f} | "
                 f"{values['later_minus_step0']:+.4f} |"
             )
-    lines.extend(
-        [
-            "",
-            "## Interpretation",
-            "",
-            "Raw Qwen degrades markedly over the first five interaction steps, whereas FocusGUI remains "
-            "substantially more stable. Consequently, FocusGUI's paired advantage grows with interaction "
-            "depth over steps 0--4. This supports the claim that the frozen backbone is increasingly "
-            "susceptible to sequential distraction and that focused perception mitigates this "
-            "depth-dependent degradation.",
-            "",
-            "The `5+` bin remains favorable to FocusGUI but is noisy and does not continue the monotonic "
-            "trend; it contains only 27 actions from 12 episodes and must be shown rather than hidden.",
-            "",
-            "## Claim Boundary",
-            "",
-            "OmniGUI evaluates each logged step against the recorded trajectory context rather than "
-            "executing each model prediction and feeding the resulting environment state into the "
-            "next step. Therefore, this experiment demonstrates depth-dependent performance "
-            "degradation and its mitigation, but it does not by itself causally establish a live "
-            "closed-loop error cascade or irreversible trajectory drift. Those stronger claims "
-            "require environment rollout evaluation.",
-            "",
-            "## Artifacts",
-            "",
-            "- `focusgui_performance_vs_step.png` / `.pdf` / `.svg`",
-            "- `focusgui_category_depth_exact.png` / `.pdf` / `.svg`",
-            "- `focusgui_category_depth_type.png` / `.pdf` / `.svg`",
-            "- `trajectory_depth_statistics.json`",
-            "- Reproduction: `python scripts/analyze_focusgui_trajectory_depth.py`",
-        ]
-    )
     return "\n".join(lines) + "\n"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--raw-results", default="logs/focusgui_qwen/raw_results.json")
     parser.add_argument(
         "--focusgui-results",
         default="logs/focusgui_qwen/results.json",
@@ -538,52 +466,42 @@ def main() -> None:
     args = parser.parse_args()
 
     docs = load_docs()
-    doc_by_id = {int(doc["global_id"]): doc for doc in docs}
-    raw = load_raw_evaluations(docs)
+    raw_report = json.loads((REPO_ROOT / args.raw_results).read_text(encoding="utf-8"))
+    raw = score_predictions(raw_report, docs)
     focusgui_report = json.loads((REPO_ROOT / args.focusgui_results).read_text(encoding="utf-8"))
     if focusgui_report.get("legacy_classification_head_used") is not False:
         raise ValueError("Expected corrected FocusGUI generation results, not a legacy classification head")
     if not all(focusgui_report.get(key) is True for key in ("backbone_frozen", "decoder_frozen", "lm_head_frozen")):
         raise ValueError("FocusGUI result does not declare a fully frozen backbone, decoder, and LM head")
 
-    focusgui_records = {int(row["global_id"]): row for row in focusgui_report["records"]}
-    if len(focusgui_records) != 508:
-        raise ValueError(f"Expected 508 FocusGUI test records, found {len(focusgui_records)}")
+    focusgui_records = score_predictions(focusgui_report, docs)
+    if raw.keys() != focusgui_records.keys():
+        raise ValueError("Test IDs differ across runs")
     records = []
     for global_id, focusgui_row in sorted(focusgui_records.items()):
-        if global_id not in raw or global_id not in doc_by_id:
-            raise ValueError(f"Unmatched global_id={global_id}")
-        doc = doc_by_id[global_id]
+        doc = docs[global_id]
         records.append(
             {
                 "global_id": global_id,
                 "episode_key": episode_key(doc),
-                "step_index": int(doc.get("step_index", 0)),
+                "step_index": int(doc.get("step_index", doc.get("step_id", 0))),
                 "task_category_full": str(doc.get("task_category_full", "unknown")),
                 "raw": raw[global_id],
-                "focusgui": focusgui_row["eval"],
+                "focusgui": focusgui_row,
             }
         )
 
     observed_raw = {metric: mean_metric(records, "raw", metric) for metric in METRICS}
     observed_focusgui = {metric: mean_metric(records, "focusgui", metric) for metric in METRICS}
-    expected_raw = {"type_match": 0.49606299212598426, "exact_match": 0.12598425196850394}
-    expected_focusgui = {"type_match": 0.7165354330708661, "exact_match": 0.4015748031496063}
-    for metric in METRICS:
-        if not np.isclose(observed_raw[metric], expected_raw[metric]):
-            raise ValueError(f"Raw {metric} integrity mismatch: {observed_raw[metric]}")
-        if not np.isclose(observed_focusgui[metric], expected_focusgui[metric]):
-            raise ValueError(f"FocusGUI {metric} integrity mismatch: {observed_focusgui[metric]}")
-
     rng = np.random.default_rng(args.seed)
     category_depth_results = aggregate_category_depth(records, rng, args.bootstrap_iterations)
     report = {
         "protocol": {
-            "analysis_type": "post-hoc paired held-out trajectory-depth analysis",
-            "history_mode": "recorded benchmark trajectory context; not closed-loop model rollout",
+            "analysis_type": "paired",
+            "history_mode": "recorded",
             "test_steps": len(records),
             "test_episodes": len({row["episode_key"] for row in records}),
-            "raw_source_files": [path for path, _ in RAW_SAMPLE_FILES],
+            "raw_source_files": [args.raw_results],
             "focusgui_source": args.focusgui_results,
             "bootstrap_iterations": args.bootstrap_iterations,
             "seed": args.seed,

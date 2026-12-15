@@ -1,10 +1,4 @@
 #!/usr/bin/env python
-"""Extract frozen MiniCPM-o multimodal hidden states for the FocusGUI pipeline.
-
-The extractor runs MiniCPM-o's real local chat preprocessing/forward path and
-captures the long-sequence LLM prefill hidden state with a forward hook.  It
-does not read labels or raw model predictions.
-"""
 
 from __future__ import annotations
 
@@ -87,7 +81,6 @@ def extract_one(model: MiniCPMo, doc: Dict, proj_dim: int, projection_seed: int,
     def hook(_module, _inputs, output):
         hidden = _hidden_from_output(output)
         if hidden is not None and hidden.ndim == 3 and hidden.shape[1] > 1:
-            # Keep only CPU copy of the longest prefill seen. Decode steps have length 1.
             if not captured or hidden.shape[1] > captured[0].shape[1]:
                 captured[:] = [hidden.detach().float().cpu()]
 

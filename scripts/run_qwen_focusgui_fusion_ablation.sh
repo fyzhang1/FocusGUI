@@ -43,8 +43,7 @@ run_mode() {
 }
 
 EXTRA_ARGS=("$@")
-# Train every variant under the same protocol; do not assume cached results.
-for mode in dynamic fullmodal_only uniform static naive_concat; do
+for mode in dynamic fullmodal_only uniform static naive_concat matched_concat; do
     run_mode "$mode"
 done
 
@@ -52,7 +51,7 @@ done
 from pathlib import Path
 import sys
 root = Path(sys.argv[1])
-missing = [mode for mode in ("dynamic", "fullmodal_only", "uniform", "static", "naive_concat") if not (root / mode / "results.json").exists()]
+missing = [mode for mode in ("dynamic", "fullmodal_only", "uniform", "static", "naive_concat", "matched_concat") if not (root / mode / "results.json").exists()]
 if missing:
     raise SystemExit(f"Missing formal results: {missing}")
 print("All formal fusion-control results are present.")

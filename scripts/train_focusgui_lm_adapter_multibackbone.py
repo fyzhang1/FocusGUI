@@ -1,20 +1,4 @@
 #!/usr/bin/env python
-"""Train corrected FocusGUI LM-conditioning adapters on non-Qwen backbones.
-
-Supported frozen local backbones:
-  * openbmb/MiniCPM-o-4_5
-  * VITA-MLLM/VITA-1.5
-  * baichuan-inc/Baichuan-Omni-1d5
-
-This is deliberately not the standalone classification-head path. FocusGUI maps
-label-free evidence streams to residual prompt embeddings. The original
-backbone decoder and LM head remain frozen and autoregressively generate the
-action JSON. Only FocusGUI parameters receive gradients.
-
-The portable evidence contract uses frozen model prefill hidden states plus
-label-free screen/audio/video descriptors. It excludes benchmark taxonomy,
-ground-truth actions, future states, episode length, and IDs from features.
-"""
 
 from __future__ import annotations
 
@@ -42,12 +26,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from lmms_eval.tasks.agentcpm_gui.utils import (  # noqa: E402
+    canonical_action_target,
     eval_logger,
     evaluate_omni_step,
-    omni_doc_to_text,
     unified_v2_doc_to_messages,
 )
-from scripts.focusgui_common import load_docs  # noqa: E402
+from scripts.focusgui_common import load_docs, split_by_episode
 
 eval_logger.remove()
 
@@ -60,7 +44,7 @@ BACKBONE_DEFAULTS = {
     },
     "vita": {
         "pretrained": "VITA-MLLM/VITA-1.5",
-        "hidden_cache": "logs/focusgui_evidence/vita_1_5_hidden_p256_strict.npz",
+        "hidden_cache": "logs/focusgui_evidence/vita_1_5_hidden_p256_unified_v2.npz",
         "out_dir": "logs/focusgui_lm_adapter_vita_strict",
     },
     "baichuan": {
@@ -79,24 +63,6 @@ GROUP_NAMES = [
     "model_query_hidden",
 ]
 
-EVIDENCE_CONTRACT = {
-    "screen_descriptor": "Label-free current-screen appearance descriptor",
-    "audio_descriptor": "Label-free acoustic descriptor from the current audio",
-    "video_descriptor": "Label-free temporal descriptor from the current video",
-    "observable_state": "Current step index and observed action-history length only",
-    "model_global_hidden": "Frozen backbone mean prefill hidden evidence",
-    "model_query_hidden": "Frozen backbone final prefill/query hidden evidence",
-}
-
-FORBIDDEN_EVIDENCE = [
-    "ground-truth action",
-    "task category",
-    "episode length",
-    "future state",
-    "media paths as lexical features",
-    "app, episode, document, or global identifiers",
-]
-
 
 def set_seed(seed: int) -> None:
     random.seed(seed)
@@ -104,52 +70,6 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-
-
-def split_by_episode(
-    docs: Sequence[Dict], test_ratio: float, dev_ratio: float, seed: int
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    groups = np.asarray([f"{d.get('app')}-{d.get('episode_id')}" for d in docs])
-    unique = np.asarray(sorted(set(groups.tolist())))
-    rng = np.random.default_rng(seed)
-    rng.shuffle(unique)
-    n_test = max(1, int(round(len(unique) * test_ratio)))
-    n_dev = max(1, int(round(len(unique) * dev_ratio)))
-    test_groups = set(unique[:n_test])
-    dev_groups = set(unique[n_test : n_test + n_dev])
-    train_groups = set(unique[n_test + n_dev :])
-    train_idx = np.asarray([i for i, g in enumerate(groups) if g in train_groups], dtype=np.int64)
-    dev_idx = np.asarray([i for i, g in enumerate(groups) if g in dev_groups], dtype=np.int64)
-    test_idx = np.asarray([i for i, g in enumerate(groups) if g in test_groups], dtype=np.int64)
-    return train_idx, dev_idx, test_idx
-
-
-def _box_center(box: Sequence[Sequence[float]]) -> Tuple[float, float]:
-    (x1, y1), (x2, y2) = box
-    return (float(x1) + float(x2)) / 2.0, (float(y1) + float(y2)) / 2.0
-
-
-def _normalized_point(doc: Dict, point: Tuple[float, float]) -> List[int]:
-    width = max(float(doc.get("image_width") or 1.0), 1.0)
-    height = max(float(doc.get("image_height") or 1.0), 1.0)
-    return [
-        int(round(np.clip(point[0] / width * 1000.0, 0.0, 1000.0))),
-        int(round(np.clip(point[1] / height * 1000.0, 0.0, 1000.0))),
-    ]
-
-
-def canonical_action_target(doc: Dict) -> str:
-    action_type = int(doc["result_action_type"])
-    action: Dict = {"action_type": action_type}
-    if action_type in {0, 1, 2}:
-        action["coordinate"] = _normalized_point(doc, _box_center(json.loads(doc["result_touch_xy"])))
-    elif action_type in {3, 4, 5, 6}:
-        start_box, end_box = json.loads(doc["result_lift_xy"])
-        action["start_coordinate"] = _normalized_point(doc, _box_center(start_box))
-        action["end_coordinate"] = _normalized_point(doc, _box_center(end_box))
-    elif action_type == 7:
-        action["text"] = str(doc.get("result_action_text", ""))
-    return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
 
 
 def aggregate(records: Sequence[Dict]) -> Dict:
@@ -188,8 +108,12 @@ def aggregate(records: Sequence[Dict]) -> Dict:
     }
 
 
-def load_hidden_evidence(docs: Sequence[Dict], path: Path) -> Tuple[np.ndarray, np.ndarray, Dict]:
+def load_hidden_evidence(docs: Sequence[Dict], path: Path, vita_frames: int | None = None) -> Tuple[np.ndarray, np.ndarray, Dict]:
     data = np.load(path, allow_pickle=True)
+    if vita_frames is not None and (
+        "unified_v2_frames" not in data or int(data["unified_v2_frames"].item()) != vita_frames
+    ):
+        raise ValueError("Rebuild the VITA cache with the matching --max-frames setting.")
     required = {"keys", "global_features", "query_features"}
     missing_arrays = required.difference(data.files)
     if missing_arrays:
@@ -216,13 +140,11 @@ def load_hidden_evidence(docs: Sequence[Dict], path: Path) -> Tuple[np.ndarray, 
         "documents": int(len(order)),
         "global_dim": int(global_hidden.shape[1]),
         "query_dim": int(query_hidden.shape[1]),
-        "label_free_contract": True,
     }
     return global_hidden, query_hidden, audit
 
 
 class EvidenceTransform:
-    """Train-fitted standardization for portable, inference-time evidence."""
 
     def __init__(self, names: Sequence[str], means: Sequence[np.ndarray], scales: Sequence[np.ndarray]):
         self.names = list(names)
@@ -261,8 +183,6 @@ def build_raw_evidence(
     dense = np.load(dense_cache)["dense"].astype(np.float32)
     if dense.shape[0] != len(docs) or dense.shape[1] < 594:
         raise ValueError(f"Unexpected dense cache shape: {dense.shape}")
-    # Only label-free media blocks are retained. The old final four metadata
-    # fields are intentionally ignored because one of them is episode length.
     screen = dense[:, :299]
     audio = dense[:, 299:333]
     video = dense[:, 333:594]
@@ -279,8 +199,19 @@ def build_raw_evidence(
     return [screen, audio, video, observable_state, global_hidden, query_hidden]
 
 
+def restrict_baichuan_media(docs, groups, wrapper):
+    media_dir = REPO_ROOT / "data" / "benchmark"
+    for index, doc in enumerate(docs):
+        messages = unified_v2_doc_to_messages(doc, {"media_dir": str(media_dir)})
+        _, _, visuals = wrapper._parse_messages(messages)
+        selected, path = wrapper._select_primary_media(visuals)
+        for name, features in zip(("image", "audio", "video"), groups[:3]):
+            source = doc.get(f"{name}_path")
+            if name != selected or not source or (media_dir / source).resolve() != Path(path).resolve():
+                features[index] = 0
+
+
 class DeterministicFocusGUIAdapter(nn.Module):
-    """Query-conditioned evidence posterior and deterministic action bottleneck."""
 
     def __init__(
         self,
@@ -314,7 +245,6 @@ class DeterministicFocusGUIAdapter(nn.Module):
         )
         self.latent_projection = nn.Linear(z_dim, num_latent_tokens * model_dim)
         nn.init.normal_(self.group_embedding, mean=0.0, std=0.02)
-        # An untrained adapter must exactly preserve the frozen raw model.
         nn.init.zeros_(self.latent_projection.weight)
         nn.init.zeros_(self.latent_projection.bias)
 
@@ -342,7 +272,6 @@ class PromptState:
 
 @contextmanager
 def supervised_lm_head_window(lm_head: nn.Module, start: int, end: int):
-    """Restrict the frozen LM head to causal positions supervising the action."""
 
     def select_hidden(_module, args):
         if not args or not torch.is_tensor(args[0]) or args[0].ndim != 3:
@@ -389,7 +318,6 @@ def extend_positions(
 
 class FrozenLMBackend:
     name: str
-    modality_contract: str
 
     def __init__(self) -> None:
         self.model_dim = 0
@@ -485,7 +413,6 @@ class FrozenLMBackend:
 
 class MiniCPMBackend(FrozenLMBackend):
     name = "MiniCPM-o-4.5"
-    modality_contract = "Native MiniCPM local prompt with screenshot, audio, sampled video frames/audio, and text"
 
     def __init__(self, pretrained: str, max_video_frames: int) -> None:
         super().__init__()
@@ -612,7 +539,6 @@ class MiniCPMBackend(FrozenLMBackend):
 
 class VITABackend(FrozenLMBackend):
     name = "VITA-1.5"
-    modality_contract = "Native VITA local prompt with video frames, audio, current screenshot, and text"
 
     def __init__(self, pretrained: str, max_video_frames: int) -> None:
         super().__init__()
@@ -721,11 +647,6 @@ class _CapturedMultimodalEmbeddings(RuntimeError):
 
 class BaichuanBackend(FrozenLMBackend):
     name = "Baichuan-Omni-1d5"
-    modality_contract = (
-        "Native Baichuan generation sees one primary medium (video > screenshot > audio); "
-        "FocusGUI separately receives label-free descriptors for all observed media"
-    )
-
     def __init__(
         self,
         pretrained: str,
@@ -734,10 +655,6 @@ class BaichuanBackend(FrozenLMBackend):
         video_max_pixels: int,
     ) -> None:
         super().__init__()
-        # Baichuan's remote audio module imports DeepSpeed solely to register
-        # VQ codebooks as external ZeRO parameters.  ZeRO is not used by this
-        # single-process frozen-backbone path, so provide the inference-safe
-        # no-op registration API when the optional dependency is absent.
         try:
             import deepspeed  # noqa: F401
         except ModuleNotFoundError:
@@ -844,10 +761,6 @@ class BaichuanBackend(FrozenLMBackend):
         )
 
     def generate_embeddings(self, embeddings, attention_mask, position_ids, max_new_tokens):
-        # This checkpoint's custom GenerationMixin emits a tuple of None
-        # cache entries even with use_cache=False and then dereferences it on
-        # the next step. Reproduce native greedy, no-cache decoding directly
-        # through the unchanged Transformer and LM head.
         current = embeddings
         current_mask = attention_mask
         current_positions = position_ids
@@ -1010,13 +923,10 @@ def checkpoint_metadata(
     training_log: List[Dict],
 ) -> Dict:
     return {
-        "method": "Corrected deterministic FocusGUI latent residual conditioning through frozen decoder and LM head",
+        "method": "FocusGUI",
         "backbone": backend.name,
         "backbone_pretrained": args.pretrained,
-        "modality_contract": backend.modality_contract,
         "split": split,
-        "evidence_contract": EVIDENCE_CONTRACT,
-        "forbidden_evidence": FORBIDDEN_EVIDENCE,
         "evidence_audit": evidence_audit,
         "group_names": GROUP_NAMES,
         "group_dims": [int(mean.shape[0]) for mean in transform.means],
@@ -1026,12 +936,17 @@ def checkpoint_metadata(
         "z_dim": args.z_dim,
         "num_latent_tokens": args.num_latent_tokens,
         "residual_scale": args.residual_scale,
+        "learning_rate": args.lr,
+        "weight_decay": args.weight_decay,
+        "max_grad_norm": args.max_grad_norm,
+        "max_video_frames": args.max_video_frames,
+        "input_protocol": "unified_v2_matched",
         "vib": False,
         "kl_loss": False,
         "legacy_classification_head_used": False,
         "decoder_frozen": True,
         "lm_head_frozen": True,
-        "checkpoint_selection": "minimum dev per-action teacher-forced token NLL; test never consulted",
+        "checkpoint_selection": "dev_action_nll",
         "adapter_parameters": int(sum(p.numel() for p in adapter.parameters())),
         "trainable_backbone_parameters": int(sum(p.numel() for p in backend.parameters() if p.requires_grad)),
         "training_log": training_log,
@@ -1056,8 +971,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--residual-scale", type=float, default=1.0)
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--patience", type=int, default=2)
-    parser.add_argument("--lr", type=float, default=5e-4)
-    parser.add_argument("--weight-decay", type=float, default=2e-3)
+    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-3)
+    parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--max-new-tokens", type=int, default=64)
     parser.add_argument("--activation-offload-threshold", type=int, default=5500)
@@ -1084,8 +1000,7 @@ def main() -> None:
     args = parse_args()
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         raise RuntimeError(
-            "This corrected multi-backbone runner is single-process by design. "
-            "Use CUDA_VISIBLE_DEVICES to select one GPU; do not launch it with torchrun."
+            "Use one process for multi-backbone training."
         )
     set_seed(args.seed)
     docs = load_docs()
@@ -1098,17 +1013,19 @@ def main() -> None:
         test_idx = test_idx[: args.test_limit]
 
     global_hidden, query_hidden, hidden_audit = load_hidden_evidence(
-        docs, REPO_ROOT / args.hidden_cache
+        docs, REPO_ROOT / args.hidden_cache, args.max_video_frames if args.backbone == "vita" else None
     )
     raw_groups = build_raw_evidence(
         docs, REPO_ROOT / args.dense_cache, global_hidden, query_hidden
     )
+    backend = build_backend(args)
+    if args.backbone == "baichuan":
+        restrict_baichuan_media(docs, raw_groups, backend.wrapper)
     transform = EvidenceTransform.fit(raw_groups, train_idx)
     train_groups = transform.transform(raw_groups, train_idx)
     dev_groups = transform.transform(raw_groups, dev_idx)
     test_groups = transform.transform(raw_groups, test_idx)
 
-    backend = build_backend(args)
     query_index = GROUP_NAMES.index("model_query_hidden")
     adapter = DeterministicFocusGUIAdapter(
         [group.shape[1] for group in train_groups],
@@ -1190,9 +1107,11 @@ def main() -> None:
                     args.residual_scale,
                     args.activation_offload_threshold,
                 )
-                (loss / args.grad_accum).backward()
+                group_start = train_step - train_step % args.grad_accum
+                group_size = min(args.grad_accum, len(permutation) - group_start)
+                (loss / group_size).backward()
                 if (train_step + 1) % args.grad_accum == 0 or train_step + 1 == len(permutation):
-                    torch.nn.utils.clip_grad_norm_(adapter.parameters(), 2.0)
+                    torch.nn.utils.clip_grad_norm_(adapter.parameters(), args.max_grad_norm)
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
                 value = float(loss.detach().cpu())
@@ -1255,6 +1174,8 @@ def main() -> None:
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Adapter checkpoint does not exist: {checkpoint_path}")
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    if args.backbone in {"baichuan", "vita"} and checkpoint["metadata"].get("input_protocol") != "unified_v2_matched":
+        raise ValueError("Retrain the adapter with the current input protocol.")
     adapter.load_state_dict(checkpoint["adapter"])
     adapter.to(backend.device).eval()
 

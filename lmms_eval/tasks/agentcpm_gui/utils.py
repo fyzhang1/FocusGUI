@@ -1638,40 +1638,22 @@ def auto_detect_and_normalize_coordinate(
     screen_height: int = 2400,
     coordinate_type: str = "auto"
 ) -> List[int]:
-    """
-    Auto-detect coordinate type and normalize to [0, 1000] range.
-    
-    Coordinates are always in [x, y] format.
-    
-    Args:
-        coordinate: Input coordinate [x, y]
-        screen_width: Screen width in pixels (for pixel coordinate conversion)
-        screen_height: Screen height in pixels (for pixel coordinate conversion)
-        coordinate_type: "auto" (detect based on value), "pixel", or "normalized"
-        
-    Returns:
-        Normalized coordinate [x, y] in [0, 1000] range
-    """
     if not coordinate or len(coordinate) != 2:
         return [-1, -1]
     
     x, y = coordinate[0], coordinate[1]
     
-    # Auto-detect mode
     if coordinate_type == "auto":
-        # If any coordinate > 1000, treat as pixel coordinate
         if x > 1000 or y > 1000:
             coordinate_type = "pixel"
         else:
             coordinate_type = "normalized"
     
-    # Convert pixel to normalized
     if coordinate_type == "pixel":
         norm_x = int(x / screen_width * 1000)
         norm_y = int(y / screen_height * 1000)
         return [norm_x, norm_y]
     
-    # Already normalized
     return [int(x), int(y)]
 
 
@@ -1679,18 +1661,6 @@ def is_point_in_rect(
     pred_coord: List[float],
     gt_rect: List[List[float]]
 ) -> bool:
-    """
-    Check if a point is inside a rectangle.
-    
-    All coordinates are in [x, y] format.
-    
-    Args:
-        pred_coord: Predicted coordinate [x, y]
-        gt_rect: Ground truth rectangle [[x1, y1], [x2, y2]] (top-left, bottom-right)
-        
-    Returns:
-        True if point is inside rectangle (inclusive)
-    """
     if not pred_coord or len(pred_coord) != 2:
         return False
     if not gt_rect or len(gt_rect) != 2:
@@ -1704,198 +1674,76 @@ def is_point_in_rect(
     x1, y1 = gt_rect[0][0], gt_rect[0][1]
     x2, y2 = gt_rect[1][0], gt_rect[1][1]
     
-    # Ensure min/max are correct (handle reversed coordinates)
     x_min, x_max = min(x1, x2), max(x1, x2)
     y_min, y_max = min(y1, y2), max(y1, y2)
     
     return (x_min <= pred_x <= x_max) and (y_min <= pred_y <= y_max)
 
 
+def _read_coordinate(doc: Dict, stem: str) -> Tuple[list, bool]:
+    value = doc.get(stem + "_xy")
+    legacy = value is None
+    if legacy:
+        value = doc.get(stem + "_yx")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return [], legacy
+    return (value if isinstance(value, list) else []), legacy
+
+
+def _coordinate_info(value: list, legacy: bool) -> Dict:
+    def point(item):
+        return isinstance(item, list) and len(item) == 2 and all(
+            type(v) in (int, float) and math.isfinite(v) for v in item
+        )
+
+    if point(value):
+        xy = value[::-1] if legacy else value
+        return {"type": "point", "point": xy, "rect": None, "center": xy}
+    if isinstance(value, list) and len(value) == 2 and all(map(point, value)):
+        rect = [p[::-1] for p in value] if legacy else value
+        center = [(a + b) / 2 for a, b in zip(*rect)]
+        return {"type": "rect", "point": None, "rect": rect, "center": center}
+    return {"type": "none", "point": None, "rect": None, "center": None}
+
+
 def parse_ground_truth_coordinate(doc: Dict) -> Dict:
-    """
-    Parse ground truth coordinate from document.
-    
-    Supports two formats:
-    1. Single point: [x, y] or "[x, y]" (string)
-    2. Rectangle: [[x1, y1], [x2, y2]] or "[[x1, y1], [x2, y2]]" (string)
-    
-    Uses field: result_touch_xy (preferred) or result_touch_yx (legacy, will swap)
-    
-    Args:
-        doc: Document containing ground truth
-        
-    Returns:
-        Dict with keys:
-        - "type": "point" or "rect"
-        - "point": [x, y] (for point type)
-        - "rect": [[x1, y1], [x2, y2]] (for rect type)
-        - "center": [x, y] (center point, for distance calculation)
-    """
-    # Try new field name first (result_touch_xy)
-    coord_data = doc.get('result_touch_xy')
-    is_legacy_format = False
-    
-    # Fallback to legacy field name (result_touch_yx)
-    if coord_data is None:
-        coord_data = doc.get('result_touch_yx')
-        is_legacy_format = True
-    
-    if coord_data is None:
-        return {"type": "none", "point": None, "rect": None, "center": None}
-    
-    # Parse string to list if needed
-    if isinstance(coord_data, str):
-        try:
-            coord_data = json.loads(coord_data)
-        except json.JSONDecodeError:
-            return {"type": "none", "point": None, "rect": None, "center": None}
-    
-    if not isinstance(coord_data, list) or len(coord_data) == 0:
-        return {"type": "none", "point": None, "rect": None, "center": None}
-    
-    # Detect format: point [x, y] vs rectangle [[x1, y1], [x2, y2]]
-    if isinstance(coord_data[0], list):
-        # Rectangle format [[x1, y1], [x2, y2]]
-        if len(coord_data) >= 2 and len(coord_data[0]) == 2 and len(coord_data[1]) == 2:
-            if is_legacy_format:
-                # Swap y, x to x, y for legacy format
-                rect = [
-                    [coord_data[0][1], coord_data[0][0]],
-                    [coord_data[1][1], coord_data[1][0]]
-                ]
-            else:
-                rect = [coord_data[0], coord_data[1]]
-            
-            # Calculate center
-            center_x = (rect[0][0] + rect[1][0]) / 2
-            center_y = (rect[0][1] + rect[1][1]) / 2
-            
-            return {
-                "type": "rect",
-                "point": None,
-                "rect": rect,
-                "center": [center_x, center_y]
-            }
-    else:
-        # Point format [x, y]
-        if len(coord_data) == 2:
-            if is_legacy_format:
-                # Swap y, x to x, y for legacy format
-                point = [coord_data[1], coord_data[0]]
-            else:
-                point = [coord_data[0], coord_data[1]]
-            
-            return {
-                "type": "point",
-                "point": point,
-                "rect": None,
-                "center": point
-            }
-    
-    return {"type": "none", "point": None, "rect": None, "center": None}
-
-
-def _parse_single_coordinate_field(
-    doc: Dict,
-    xy_field: str,
-    yx_field: str
-) -> Dict:
-    """
-    Parse a single coordinate field from document.
-    
-    Args:
-        doc: Document containing coordinate data
-        xy_field: Field name for [x, y] format (preferred)
-        yx_field: Field name for [y, x] format (legacy)
-        
-    Returns:
-        Dict with "type", "point", "rect", "center" keys
-    """
-    coord_data = doc.get(xy_field)
-    is_legacy_format = False
-    
-    if coord_data is None:
-        coord_data = doc.get(yx_field)
-        is_legacy_format = True
-    
-    if coord_data is None:
-        return {"type": "none", "point": None, "rect": None, "center": None}
-    
-    if isinstance(coord_data, str):
-        # Handle empty string
-        if coord_data.strip() == "":
-            return {"type": "none", "point": None, "rect": None, "center": None}
-        try:
-            coord_data = json.loads(coord_data)
-        except json.JSONDecodeError:
-            return {"type": "none", "point": None, "rect": None, "center": None}
-    
-    if not isinstance(coord_data, list) or len(coord_data) == 0:
-        return {"type": "none", "point": None, "rect": None, "center": None}
-    
-    # Detect format:
-    # 1. Simple point: [x, y] 
-    # 2. Single rectangle: [[x1, y1], [x2, y2]]
-    # 3. Multiple rectangles: [[[x1,y1],[x2,y2]], [[x3,y3],[x4,y4]]] - use first rect
-    
-    if isinstance(coord_data[0], list):
-        # Check if this is multiple rectangles format: [[[x1,y1],[x2,y2]], [[x3,y3],[x4,y4]]]
-        if len(coord_data) >= 1 and isinstance(coord_data[0], list) and len(coord_data[0]) >= 2:
-            first_elem = coord_data[0][0]
-            if isinstance(first_elem, list):
-                # This is multiple rectangles format - use the first rectangle
-                first_rect = coord_data[0]
-                if len(first_rect) >= 2 and len(first_rect[0]) == 2 and len(first_rect[1]) == 2:
-                    if is_legacy_format:
-                        rect = [[first_rect[0][1], first_rect[0][0]], [first_rect[1][1], first_rect[1][0]]]
-                    else:
-                        rect = [first_rect[0], first_rect[1]]
-                    center_x = (rect[0][0] + rect[1][0]) / 2
-                    center_y = (rect[0][1] + rect[1][1]) / 2
-                    return {"type": "rect", "point": None, "rect": rect, "center": [center_x, center_y]}
-            else:
-                # Single rectangle format: [[x1, y1], [x2, y2]]
-                if len(coord_data) >= 2 and len(coord_data[0]) == 2 and len(coord_data[1]) == 2:
-                    if is_legacy_format:
-                        rect = [[coord_data[0][1], coord_data[0][0]], [coord_data[1][1], coord_data[1][0]]]
-                    else:
-                        rect = [coord_data[0], coord_data[1]]
-                    center_x = (rect[0][0] + rect[1][0]) / 2
-                    center_y = (rect[0][1] + rect[1][1]) / 2
-                    return {"type": "rect", "point": None, "rect": rect, "center": [center_x, center_y]}
-    else:
-        # Point format: [x, y]
-        if len(coord_data) == 2:
-            if is_legacy_format:
-                point = [coord_data[1], coord_data[0]]
-            else:
-                point = [coord_data[0], coord_data[1]]
-            return {"type": "point", "point": point, "rect": None, "center": point}
-    
-    return {"type": "none", "point": None, "rect": None, "center": None}
+    return _coordinate_info(*_read_coordinate(doc, "result_touch"))
 
 
 def parse_ground_truth_swipe_coordinates(doc: Dict) -> Dict:
-    """
-    Parse both start (touch) and end (lift) coordinates for SWIPE actions.
-    
-    Args:
-        doc: Document containing ground truth with:
-            - result_touch_xy / result_touch_yx: Start coordinate
-            - result_lift_xy / result_lift_yx: End coordinate
-            
-    Returns:
-        Dict with keys:
-        - "start": Coordinate info for start point (from parse_ground_truth_coordinate)
-        - "end": Coordinate info for end point
-    """
-    start_info = _parse_single_coordinate_field(doc, "result_touch_xy", "result_touch_yx")
-    end_info = _parse_single_coordinate_field(doc, "result_lift_xy", "result_lift_yx")
-    
+    touch, touch_yx = _read_coordinate(doc, "result_touch")
+    lift, lift_yx = _read_coordinate(doc, "result_lift")
+    if len(lift) == 2 and all(_coordinate_info(box, lift_yx)["type"] == "rect" for box in lift):
+        touch, lift = lift
+        touch_yx = lift_yx
     return {
-        "start": start_info,
-        "end": end_info
+        "start": _coordinate_info(touch, touch_yx),
+        "end": _coordinate_info(lift, lift_yx),
     }
+
+
+def canonical_action_target(doc: Dict) -> str:
+    def normalized(info):
+        if info["center"] is None:
+            raise ValueError(f"Missing action coordinate in episode {doc.get('episode_id')}")
+        size = (doc.get("image_width") or 1080, doc.get("image_height") or 2400)
+        return [max(0, min(1000, round(x / float(d) * 1000))) for x, d in zip(info["center"], size)]
+
+    action_type = OmniActionType(int(doc["result_action_type"]))
+    action = {"action_type": action_type}
+    if action_type in (OmniActionType.TAP, OmniActionType.DOUBLE_TAP, OmniActionType.LONG_PRESS):
+        action["coordinate"] = normalized(parse_ground_truth_coordinate(doc))
+    elif action_type in (OmniActionType.SWIPE_UP, OmniActionType.SWIPE_DOWN,
+                         OmniActionType.SWIPE_LEFT, OmniActionType.SWIPE_RIGHT):
+        swipe = parse_ground_truth_swipe_coordinates(doc)
+        action["start_coordinate"] = normalized(swipe["start"])
+        action["end_coordinate"] = normalized(swipe["end"])
+    elif action_type == OmniActionType.INPUT:
+        action["text"] = str(doc.get("result_action_text") or "")
+    return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
 
 
 def evaluate_swipe_coordinate_match(
@@ -1907,24 +1755,6 @@ def evaluate_swipe_coordinate_match(
     screen_height: int = 2400,
     coordinate_type: str = "auto"
 ) -> Tuple[bool, Optional[float], Optional[float]]:
-    """
-    Evaluate if predicted swipe coordinates match ground truth.
-    
-    Args:
-        pred_start: Predicted start coordinate [x, y]
-        pred_end: Predicted end coordinate [x, y]
-        gt_swipe_info: Ground truth from parse_ground_truth_swipe_coordinates()
-        distance_threshold: Distance threshold for matching
-        screen_width: Screen width for pixel conversion
-        screen_height: Screen height for pixel conversion
-        coordinate_type: "auto", "pixel", or "normalized"
-        
-    Returns:
-        Tuple of (is_match, start_distance, end_distance)
-        - is_match: True if both start and end match
-        - start_distance: Distance from predicted start to GT start center
-        - end_distance: Distance from predicted end to GT end center
-    """
     start_match, start_dist = evaluate_coordinate_match(
         pred_coord=pred_start,
         gt_info=gt_swipe_info["start"],
@@ -1943,7 +1773,6 @@ def evaluate_swipe_coordinate_match(
         coordinate_type=coordinate_type
     )
     
-    # Both start and end must match for swipe to be correct
     is_match = start_match and end_match
     
     return is_match, start_dist, end_dist
@@ -1957,27 +1786,12 @@ def evaluate_coordinate_match(
     screen_height: int = 2400,
     coordinate_type: str = "auto"
 ) -> Tuple[bool, Optional[float]]:
-    """
-    Evaluate if predicted coordinate matches ground truth.
-    
-    Args:
-        pred_coord: Predicted coordinate [x, y] (may be pixel or normalized)
-        gt_info: Ground truth info from parse_ground_truth_coordinate()
-        distance_threshold: Distance threshold for point matching (in [0, 1000] space)
-        screen_width: Screen width for pixel coordinate conversion
-        screen_height: Screen height for pixel coordinate conversion
-        coordinate_type: "auto", "pixel", or "normalized"
-        
-    Returns:
-        Tuple of (is_match, distance_to_center)
-    """
     if gt_info["type"] == "none" or gt_info["center"] is None:
         return False, None
     
     if not pred_coord or len(pred_coord) != 2:
         return False, None
     
-    # Normalize prediction coordinate
     norm_pred = auto_detect_and_normalize_coordinate(
         pred_coord,
         screen_width=screen_width,
@@ -1988,24 +1802,20 @@ def evaluate_coordinate_match(
     if norm_pred == [-1, -1]:
         return False, None
     
-    # Normalize GT coordinate to [0, 1000] space (GT is always in pixel coordinates)
     center = gt_info["center"]
     norm_center = auto_detect_and_normalize_coordinate(
         center,
         screen_width=screen_width,
         screen_height=screen_height,
-        coordinate_type="pixel"  # GT coordinates are always pixel values
+        coordinate_type="pixel"
     )
     
-    # Calculate distance to center in normalized space
     distance = np.sqrt(
         (norm_pred[0] - norm_center[0]) ** 2 +
         (norm_pred[1] - norm_center[1]) ** 2
     )
     
-    # Check match based on GT type
     if gt_info["type"] == "rect":
-        # Normalize rect corners to [0, 1000] space
         norm_rect = [
             auto_detect_and_normalize_coordinate(
                 gt_info["rect"][0],
@@ -2020,13 +1830,11 @@ def evaluate_coordinate_match(
                 coordinate_type="pixel"
             )
         ]
-        # Rectangle: check if point is inside normalized rect
         is_match = is_point_in_rect(norm_pred, norm_rect)
     else:
-        # Point: check distance threshold
         is_match = (distance <= distance_threshold)
     
-    return is_match, float(distance)
+    return bool(is_match), float(distance)
 
 
 # =============================================================================
@@ -3889,41 +3697,19 @@ def evaluate_omni_step(
     screen_height: int = 2400,
     coordinate_type: str = "auto"
 ) -> Dict:
-    """
-    Evaluate a single Omni step prediction.
-    
-    Supports:
-    - Automatic coordinate type detection (pixel vs normalized)
-    - Rectangle ground truth for coordinate matching
-    - All OmniActionType actions
-    
-    Args:
-        doc: Document with ground truth
-        pred_output: Model's output string
-        screen_width: Screen width for pixel coordinate conversion
-        screen_height: Screen height for pixel coordinate conversion
-        coordinate_type: "auto" (detect), "pixel", or "normalized"
-    
-    Returns:
-        Evaluation result dict
-    """
-    # Parse prediction
     pred_action = parse_omni_action(pred_output)
-    
-    # Parse ground truth
     gt_action_type = doc.get("result_action_type")
+    if isinstance(gt_action_type, str) and re.fullmatch(r"-?\d+", gt_action_type.strip()):
+        gt_action_type = int(gt_action_type)
     gt_text = doc.get("result_action_text", "")
     
-    # Parse ground truth coordinate (supports rectangle format)
     gt_coord_info = parse_ground_truth_coordinate(doc)
     
-    # Get screen dimensions from doc if available
     if doc.get("image_width"):
         screen_width = doc.get("image_width")
     if doc.get("image_height"):
         screen_height = doc.get("image_height")
     
-    # Compute metrics
     hit_format = pred_action is not None
     type_match = False
     exact_match = False
@@ -3938,9 +3724,7 @@ def evaluate_omni_step(
         type_match = (pred_type == gt_action_type)
         
         if type_match:
-            # Check based on action type
-            if pred_type in [OmniActionType.TAP, OmniActionType.LONG_PRESS]:
-                # Single coordinate actions (TAP, LONG_PRESS)
+            if pred_type in [OmniActionType.TAP, OmniActionType.DOUBLE_TAP, OmniActionType.LONG_PRESS]:
                 pred_coord = pred_action.get("coordinate")
                 if pred_coord and gt_coord_info["type"] != "none":
                     exact_match, coordinate_distance = evaluate_coordinate_match(
@@ -3954,50 +3738,30 @@ def evaluate_omni_step(
             
             elif pred_type in [OmniActionType.SWIPE_UP, OmniActionType.SWIPE_DOWN,
                               OmniActionType.SWIPE_LEFT, OmniActionType.SWIPE_RIGHT]:
-                # Dual coordinate actions (SWIPE)
                 pred_start = pred_action.get("start_coordinate", pred_action.get("coordinate"))
                 pred_end = pred_action.get("end_coordinate")
                 
-                # Parse GT swipe coordinates (both start and end)
                 gt_swipe_info = parse_ground_truth_swipe_coordinates(doc)
                 
-                if pred_start and gt_swipe_info["start"]["type"] != "none":
-                    if pred_end and gt_swipe_info["end"]["type"] != "none":
-                        # Full swipe evaluation with both coordinates
-                        exact_match, swipe_start_distance, swipe_end_distance = evaluate_swipe_coordinate_match(
-                            pred_start=pred_start,
-                            pred_end=pred_end,
-                            gt_swipe_info=gt_swipe_info,
-                            distance_threshold=140,
-                            screen_width=screen_width,
-                            screen_height=screen_height,
-                            coordinate_type=coordinate_type
-                        )
-                        coordinate_distance = swipe_start_distance
-                    else:
-                        # Only start coordinate available, evaluate start only
-                        exact_match, coordinate_distance = evaluate_coordinate_match(
-                            pred_coord=pred_start,
-                            gt_info=gt_swipe_info["start"],
-                            distance_threshold=140,
-                            screen_width=screen_width,
-                            screen_height=screen_height,
-                            coordinate_type=coordinate_type
-                        )
-            
+                if pred_start and pred_end:
+                    exact_match, swipe_start_distance, swipe_end_distance = evaluate_swipe_coordinate_match(
+                        pred_start=pred_start,
+                        pred_end=pred_end,
+                        gt_swipe_info=gt_swipe_info,
+                        distance_threshold=140,
+                        screen_width=screen_width,
+                        screen_height=screen_height,
+                        coordinate_type=coordinate_type,
+                    )
+                    coordinate_distance = swipe_start_distance
+
             elif pred_type == OmniActionType.INPUT:
-                # Text input action
-                pred_text = pred_action.get("text", "")
-                if pred_text and gt_text:
-                    pred_text_norm = pred_text.lower().strip()
-                    gt_text_norm = gt_text.lower().strip()
-                    text_match = (pred_text_norm in gt_text_norm or 
-                                 gt_text_norm in pred_text_norm)
-                    exact_match = text_match
-            
+                pred_text = pred_action.get("text", "").strip()
+                text_match = bool(pred_text) and pred_text == str(gt_text or "").strip()
+                exact_match = text_match
+
             elif pred_type in [OmniActionType.NONE, OmniActionType.BACK, OmniActionType.HOME,
                               OmniActionType.TASK_COMPLETE, OmniActionType.TASK_IMPOSSIBLE]:
-                # No-parameter actions
                 exact_match = True
     
     return {

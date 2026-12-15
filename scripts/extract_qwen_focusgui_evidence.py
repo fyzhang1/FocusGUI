@@ -1,12 +1,4 @@
 #!/usr/bin/env python
-"""Extract label-free, modality-aligned frozen Qwen evidence for FocusGUI.
-
-The extractor performs one ordinary multimodal prompt forward per step. It
-never reads action targets or benchmark task categories. Token positions are
-partitioned by Qwen's native modality placeholder IDs; the final image span is
-used as the current GUI screenshot because the V2 prompt places it after any
-history screenshot.
-"""
 
 from __future__ import annotations
 

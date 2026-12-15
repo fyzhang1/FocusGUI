@@ -1,10 +1,4 @@
 #!/usr/bin/env python
-"""Extract frozen Baichuan-Omni hidden states for the FocusGUI pipeline.
-
-This follows the local Baichuan-Omni preprocessing/generation path used by the
-raw evaluation.  It captures the LLM prefill hidden state with a forward hook
-and never uses labels or generated responses to construct features.
-"""
 
 from __future__ import annotations
 

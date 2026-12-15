@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-"""Extract label-free screen, audio, video, and state descriptors for FocusGUI."""
 
 from __future__ import annotations
 
@@ -105,21 +104,11 @@ def video_features(path: Path) -> np.ndarray:
 
 
 def observation_features(doc: dict) -> np.ndarray:
-    state = np.asarray(
-        [
-            float(doc.get("step_index", doc.get("step_id", 0))) / 30.0,
-            float(doc.get("episode_length") or 0) / 30.0,
-            len(doc.get("action_history") or []) / 30.0,
-            float(doc.get("duration") or 0),
-        ],
-        dtype=np.float32,
-    )
     return np.concatenate(
         (
             image_features(resolve_media(doc["image_path"])),
             audio_features(resolve_media(doc["audio_path"])),
             video_features(resolve_media(doc["video_path"])),
-            state,
         )
     ).astype(np.float32)
 

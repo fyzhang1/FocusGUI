@@ -1,10 +1,4 @@
 #!/usr/bin/env python
-"""Train FocusGUI as latent-token conditioning for the frozen Qwen LM decoder.
-
-FocusGUI conditions the action-boundary embeddings with continuous residuals.
-The original frozen Qwen thinker and LM head perform token-level action
-modeling and autoregressive generation.
-"""
 
 from __future__ import annotations
 
@@ -39,6 +33,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from lmms_eval.models.simple.qwen2_5_omni import Qwen2_5_Omni  # noqa: E402
 from lmms_eval.tasks.agentcpm_gui.utils import (  # noqa: E402
     ENGLISH_APPS,
+    canonical_action_target,
     eval_logger,
     evaluate_omni_step,
     omni_doc_to_target,
@@ -50,35 +45,17 @@ from scripts.focusgui_common import load_docs, split_by_episode  # noqa: E402
 eval_logger.remove()
 logging.getLogger().setLevel(logging.ERROR)
 
-EVIDENCE_CONTRACT = {
-    "text_history": "Prompt-visible goal/history plus frozen text-token hidden evidence",
-    "screen": "Frozen hidden evidence from the final image span (current screenshot)",
-    "audio": "Frozen hidden evidence at native Qwen audio-token positions",
-    "video": "Frozen hidden evidence at native Qwen video-token positions",
-    "state": "Current step index and observed action-history length only",
-    "qwen_fullmodal": "Frozen Qwen full-observation global/query hidden evidence",
-    "screen_spatial": "Frozen spatial field from the final current-screen image span",
-}
-
+CONCAT_MODES = ("naive_concat", "matched_concat")
 FUSION_MODES = (
     "dynamic",
     "static",
     "uniform",
-    "naive_concat",
+    *CONCAT_MODES,
     "fullmodal_only",
 )
 
-FUSION_DESCRIPTIONS = {
-    "dynamic": "Current-step full-modal-query-conditioned evidence selection",
-    "static": "Sample-independent learned evidence weights",
-    "uniform": "Fixed equal-weight evidence averaging",
-    "naive_concat": "Indiscriminate concatenation followed by a learned compression layer",
-    "fullmodal_only": "Single frozen Qwen full-modal evidence stream",
-}
-
 
 def observable_text(doc: Dict) -> str:
-    """Reproduce prompt-visible text without paths, taxonomy, or future state."""
     app = str(doc.get("app", ""))
     if app in ENGLISH_APPS:
         goal = str(doc.get("instruction_en") or doc.get("instruction") or "")
@@ -111,7 +88,6 @@ def build_observable_groups(
     text_dim: int,
     lexical_features: bool = False,
 ) -> Tuple[List[np.ndarray], List[np.ndarray], List[str]]:
-    """Build train-fitted evidence streams from inference-time observables only."""
     text_all = semantic_evidence["text"]
     text_train = text_all[train_idx]
     text_test = text_all[test_idx]
@@ -256,37 +232,7 @@ def load_semantic_evidence(docs: Sequence[Dict], cache_paths: Sequence[Path]) ->
     return evidence, audit
 
 
-def _box_center(box: Sequence[Sequence[float]]) -> Tuple[float, float]:
-    (x1, y1), (x2, y2) = box
-    return (float(x1) + float(x2)) / 2.0, (float(y1) + float(y2)) / 2.0
-
-
-def _normalized_point(doc: Dict, point: Tuple[float, float]) -> List[int]:
-    width = max(float(doc.get("image_width") or 1.0), 1.0)
-    height = max(float(doc.get("image_height") or 1.0), 1.0)
-    return [
-        int(round(np.clip(point[0] / width * 1000.0, 0.0, 1000.0))),
-        int(round(np.clip(point[1] / height * 1000.0, 0.0, 1000.0))),
-    ]
-
-
-def canonical_action_target(doc: Dict) -> str:
-    """Serialize GT in the same normalized JSON protocol requested from Qwen."""
-    action_type = int(doc["result_action_type"])
-    action: Dict = {"action_type": action_type}
-    if action_type in {0, 1, 2}:
-        action["coordinate"] = _normalized_point(doc, _box_center(json.loads(doc["result_touch_xy"])))
-    elif action_type in {3, 4, 5, 6}:
-        start_box, end_box = json.loads(doc["result_lift_xy"])
-        action["start_coordinate"] = _normalized_point(doc, _box_center(start_box))
-        action["end_coordinate"] = _normalized_point(doc, _box_center(end_box))
-    elif action_type == 7:
-        action["text"] = str(doc.get("result_action_text", ""))
-    return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
-
-
 class FocusGUILatentTokenAdapter(nn.Module):
-    """Fuse observable evidence and condition the frozen action decoder."""
 
     def __init__(
         self,
@@ -325,6 +271,17 @@ class FocusGUILatentTokenAdapter(nn.Module):
             nn.init.normal_(self.group_embedding, mean=0.0, std=0.02)
         elif fusion_mode == "static":
             self.static_logits = nn.Parameter(torch.zeros(self.num_groups))
+        elif fusion_mode == "matched_concat":
+            input_dim = self.num_groups * token_dim
+            budget = input_dim + 3 * token_dim ** 2 + 5 * token_dim
+            width = max(1, round((budget - 3 * token_dim) / (input_dim + token_dim + 1)))
+            self.concat_fuser = nn.Sequential(
+                nn.Linear(input_dim, width),
+                nn.GELU(),
+                nn.Linear(width, token_dim),
+                nn.GELU(),
+                nn.LayerNorm(token_dim),
+            )
         elif fusion_mode == "naive_concat":
             self.concat_fuser = nn.Sequential(
                 nn.Linear(self.num_groups * token_dim, token_dim),
@@ -339,14 +296,8 @@ class FocusGUILatentTokenAdapter(nn.Module):
         self.mu = nn.Linear(token_dim, z_dim)
         self.logvar = nn.Linear(token_dim, z_dim)
         self.latent_projection = nn.Linear(z_dim, num_latent_tokens * model_dim)
-        # Starting from unit posterior variance injects noise as large as the
-        # signal before the zero-initialized decoder projection has learned a
-        # useful direction. A low-variance initialization keeps early updates
-        # stable while leaving both posterior moments fully trainable.
         nn.init.zeros_(self.logvar.weight)
         nn.init.constant_(self.logvar.bias, initial_logvar)
-        # Identity-preserving initialization: before learning, FocusGUI leaves the
-        # frozen decoder exactly unchanged while gradients still reach W_p.
         nn.init.zeros_(self.latent_projection.weight)
         nn.init.zeros_(self.latent_projection.bias)
 
@@ -377,8 +328,6 @@ class FocusGUILatentTokenAdapter(nn.Module):
             weights[:, self.query_group_index] = 1.0
             fused = streams[:, self.query_group_index]
         else:
-            # The placeholder is returned only to keep the training/evaluation
-            # interface uniform. It is never reported as an evidence posterior.
             weights = streams.new_full(
                 (streams.shape[0], self.num_groups), 1.0 / self.num_groups
             )
@@ -486,7 +435,6 @@ def prepare_conditioned_inputs(
     prompt_inputs,
     target_ids: torch.Tensor | None,
 ) -> Tuple[Dict, torch.Tensor, int, int]:
-    """Build standard Qwen inputs without bypassing multimodal token injection."""
     device = model_device(model)
     prompt_ids = prompt_inputs["input_ids"].to(device)
     if prompt_ids.shape[0] != 1:
@@ -495,9 +443,6 @@ def prepare_conditioned_inputs(
     im_end_positions = (prompt_ids[0] == im_end_token_id).nonzero(as_tuple=False).flatten()
     if im_end_positions.numel() == 0:
         raise ValueError("Could not locate the final user <|im_end|> token in the Qwen prompt.")
-    # The generation template already appends the assistant-role prefix. FocusGUI
-    # conditions the final K prompt embeddings at this action boundary, rather
-    # than overwriting arbitrary words inside the user instruction.
     anchor_end = int(prompt_ids.shape[1])
     model_inputs = {key: value for key, value in prompt_inputs.items()}
     if target_ids is not None:
@@ -522,13 +467,6 @@ def action_cue_residual(
     latent_tokens: torch.Tensor,
     residual_scale: float,
 ):
-    """Add FocusGUI residuals while retaining Qwen's native multimodal forward path.
-
-    A forward hook is necessary here: supplying ``inputs_embeds`` directly to
-    Qwen skips its internal replacement of audio/image/video placeholder
-    embeddings with encoder features. The hook acts on ordinary text-token
-    embeddings first; Qwen then performs its original multimodal scatter.
-    """
     if latent_tokens.shape[0] != 1:
         raise ValueError("Current Qwen backend intentionally supports batch size 1 only.")
     anchor_start = anchor_end - latent_tokens.shape[1]
@@ -581,14 +519,6 @@ def thinker_forward(model: Qwen2_5_Omni, kwargs: Dict, use_audio_in_video: bool)
 
 @contextmanager
 def supervised_lm_head_window(model: Qwen2_5_Omni, start: int, end: int):
-    """Apply the frozen LM head only to hidden states supervised by action CE.
-
-    Hugging Face normally materializes vocabulary logits for every multimodal
-    prompt token even though all prompt labels are ignored. Slicing the input
-    to the original LM head to ``[prompt_len - 1, sequence_len - 1)`` is
-    mathematically identical to causal LM loss on the action suffix and avoids
-    a large ``sequence_length x vocabulary_size`` allocation.
-    """
     lm_head = model.model.thinker.lm_head
 
     def select_hidden(_module, args):
@@ -669,7 +599,6 @@ def generate_action(
 
 @torch.inference_mode()
 def generate_raw_action(model: Qwen2_5_Omni, doc: Dict, max_new_tokens: int) -> str:
-    """Run the untouched frozen Qwen generation path for a matched baseline."""
     prompt_inputs, use_audio_in_video = prepare_prompt(model, doc)
     input_length = int(prompt_inputs["input_ids"].shape[1])
     generate_kwargs = {
@@ -759,9 +688,6 @@ def evaluate_teacher_forcing(
         "token_nll": mean_token,
         "kl": mean_kl,
         "weight_entropy": mean_weight,
-        # Training gives every GUI action equal weight. Use the matching
-        # per-action validation objective so longer serialized actions do not
-        # dominate checkpoint selection merely because they contain more tokens.
         "objective": mean_sample + beta_kl * mean_kl + lambda_weight * mean_weight,
         "samples": int(sample_count),
         "target_tokens": token_count,
@@ -825,10 +751,10 @@ def main() -> None:
         default="dynamic",
         help="Evidence fusion ablation. All modes retain the same frozen decoder/LM-head path.",
     )
-    parser.add_argument("--beta-kl", type=float, default=1e-3)
+    parser.add_argument("--beta-kl", type=float, default=0.0)
     parser.add_argument("--initial-logvar", type=float, default=-4.0)
-    parser.add_argument("--lambda-weight", type=float, default=1e-3)
-    parser.add_argument("--vib", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--lambda-weight", type=float, default=0.0)
+    parser.add_argument("--vib", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-3)
     parser.add_argument("--epochs", type=int, default=3)
@@ -867,8 +793,8 @@ def main() -> None:
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
 
-    if args.fusion_mode == "naive_concat" and args.lambda_weight != 0.0:
-        raise ValueError("--lambda-weight must be 0 for naive_concat because it has no evidence posterior.")
+    if args.fusion_mode in CONCAT_MODES and args.lambda_weight != 0.0:
+        raise ValueError("--lambda-weight must be 0 for concatenation.")
 
     rank, local_rank, world_size = distributed_info()
     if world_size > 1:
@@ -950,7 +876,7 @@ def main() -> None:
             gc.collect()
             torch.cuda.empty_cache()
         raw_report = {
-            "method": "Raw frozen Qwen decoder and LM head",
+            "method": "Qwen",
             "split": split_metadata,
             "evaluation_scope": {
                 "split": args.generation_split,
@@ -1008,9 +934,8 @@ def main() -> None:
             gc.collect()
             torch.cuda.empty_cache()
         anchor_report = {
-            "method": "Frozen Qwen with zero residual at the assistant action boundary",
+            "method": "Qwen_zero_residual",
             "num_latent_tokens": args.num_latent_tokens,
-            "latent_insertion": "zero residual over the final K assistant action-boundary prompt embeddings",
             "split": split_metadata,
             "evaluation_scope": {
                 "split": args.generation_split,
@@ -1070,39 +995,22 @@ def main() -> None:
             output_device=local_rank,
             broadcast_buffers=False,
         )
-        # DDP broadcasts rank 0's initialized adapter; rank-specific RNG then
-        # prevents identical dropout masks and VIB samples across GPUs.
         set_seed(init_seed + rank)
     else:
         adapter = adapter_core
     metadata = {
-        "method": "FocusGUI latent-token conditioning through frozen Qwen decoder and LM head",
+        "method": "FocusGUI",
         "split": split_metadata,
         "init_seed": init_seed,
         "group_names": group_names,
         "group_dims": [int(x.shape[1]) for x in train_groups],
-        "evidence_contract": EVIDENCE_CONTRACT,
         "lexical_features": args.lexical_features,
         "evidence_audit": evidence_audit,
-        "forbidden_evidence": [
-            "ground-truth action",
-            "task category",
-            "episode length",
-            "future state",
-            "media paths or episode IDs",
-        ],
         "gate_query_group": args.gate_query_group,
         "fusion_mode": args.fusion_mode,
-        "fusion_description": FUSION_DESCRIPTIONS[args.fusion_mode],
-        "evidence_weights_interpretable": args.fusion_mode != "naive_concat",
-        "gate_type": (
-            "frozen-fullmodal-query-conditioned additive evidence posterior"
-            if args.fusion_mode == "dynamic"
-            else None
-        ),
+        "evidence_weights_interpretable": args.fusion_mode not in CONCAT_MODES,
         "model_dim": model_dim,
         "num_latent_tokens": num_latent_tokens,
-        "latent_insertion": "zero-initialized residual over the final K assistant action-boundary prompt embeddings",
         "residual_scale": args.residual_scale,
         "token_dim": args.token_dim,
         "z_dim": args.z_dim,
@@ -1122,8 +1030,7 @@ def main() -> None:
         "decoder_frozen": True,
         "lm_head_frozen": True,
         "legacy_classification_head_used": False,
-        "target_serialization": "canonical normalized action JSON requested by UNIFIED_V2_SYSTEM_PROMPT",
-        "checkpoint_selection": "minimum dev per-action teacher-forced objective; test is never consulted",
+        "checkpoint_selection": "dev_objective",
         "adapter_parameters": int(sum(parameter.numel() for parameter in adapter_core.parameters())),
         "thinker_parameters": int(sum(parameter.numel() for parameter in thinker.parameters())),
         "trainable_thinker_parameters": int(sum(parameter.numel() for parameter in thinker.parameters() if parameter.requires_grad)),
@@ -1261,7 +1168,7 @@ def main() -> None:
                 "train_kl": train_kl / max(int(train_samples), 1),
                 "train_weight_entropy": (
                     train_weight / max(int(train_samples), 1)
-                    if args.fusion_mode != "naive_concat"
+                    if args.fusion_mode not in CONCAT_MODES
                     else None
                 ),
                 "offloaded_samples": int(offloaded_samples),
@@ -1352,7 +1259,7 @@ def main() -> None:
         }
         for row in flat_records
     ]
-    weights_interpretable = args.fusion_mode != "naive_concat"
+    weights_interpretable = args.fusion_mode not in CONCAT_MODES
     weight_rows = (
         np.asarray([row["weights"] for row in flat_records], dtype=np.float32)
         if weights_interpretable

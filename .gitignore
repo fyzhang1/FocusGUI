@@ -15,6 +15,7 @@
 /lmms_eval/pyproject.toml
 /scripts/*
 !/scripts/focusgui_common.py
+!/scripts/test_focusgui.py
 !/scripts/prepare_omnigui_chunks.py
 !/scripts/extract_observation_descriptors.py
 !/scripts/extract_qwen_focusgui_evidence.py
